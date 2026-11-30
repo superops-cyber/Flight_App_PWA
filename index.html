@@ -652,6 +652,7 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
     </div>
 
     <div id="outbox-status" role="status" style="margin: 0 10px 10px 10px; padding: 6px 10px; border-radius: 8px; font-size: 0.8rem; font-weight: 700; background:#f9f9f9; border:1px solid #ececec; color:#555;">Outbox: 0 pending, 0 failed</div>
+    <p id="offline-package-download-status" role="status" aria-live="polite" style="margin:10px; white-space:pre-wrap;"></p>
     <section id="flight-oauth-panel" hidden style="margin:10px; padding:10px; border:1px solid #ccc;">
       <strong>Development Google connection — read-only</strong>
       <p>Uses the verified Flight App API deployment. Google requests the existing full project scopes, including write/service permissions.
@@ -660,6 +661,10 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
       <button id="flight-oauth-check" type="button" disabled>Check backend readiness</button>
       <label>Existing test flightLegId <input id="flight-oauth-leg" value="ADS26-011-1" maxlength="100"></label>
       <button id="flight-oauth-baseline" type="button">Read and save authorized baseline</button>
+      <p id="flight-oauth-baseline-status" role="status" aria-live="polite" style="white-space:pre-wrap;">No baseline request sent.</p>
+      <label>Offline package window
+        <select id="flight-package-days" class="browser-default"><option value="7">7 days</option><option value="14">14 days</option></select>
+      </label>
       <p id="flight-oauth-status" role="status">Not authorized. Pending operations are preserved.</p>
     </section>
     <div style="margin:0 10px 10px;">
@@ -727,6 +732,7 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
   </div><div id="tab2" class="app-tab">
   <script src="./flight-http-transport.js"></script>
   <script src="./flight-oauth-transport.js"></script>
+  <script src="./flight-package-storage.js"></script>
   <script src="./flight-oauth-development.js"></script>
   <script>
 
@@ -27013,10 +27019,55 @@ function _rbcHandlePhotoFile(file) {
     }
 
     function downloadOfflineCacheNow() {
-      refreshOfflineCacheNow();
+      return refreshOfflineCacheNow();
+    }
+
+    async function _refreshOAuthMissionPackage_() {
+      const button = document.getElementById('btn-refresh-offline-cache');
+      const status = document.getElementById('offline-package-download-status');
+      if (button?.disabled) return;
+      const show = message => { if (status) status.textContent = message; };
+      if (button) { button.disabled = true; button.textContent = 'LOADING...'; }
+      let downloaded = false;
+      try {
+        if (navigator.onLine) {
+          if (!window.__PWA_FLIGHT_SYNC_READ_READY__) {
+            throw new Error('Authorize with Google and verify backend readiness, then tap Refresh again. Stored package is unchanged.');
+          }
+          const days = Number(document.getElementById('flight-package-days')?.value || 7);
+          show('Downloading authorized ' + days + '-day mission package. Please keep this page open...');
+          const transfer = await window.__PWA_HTTP_TRANSPORT__('exportOfflineMissionPackage', [days]);
+          if (!transfer?.actorKey || transfer.actorKey !== window.__PWA_OAUTH_ACTOR_KEY__()) {
+            throw new Error('Download identity did not match the authenticated connection. Authorize again.');
+          }
+          await window.saveVerifiedFlightPackage(transfer, _inspectOfflinePackage_, show);
+          downloaded = true;
+        } else {
+          show('Offline: reading the verified package saved on this device...');
+        }
+        // Wait for any older read before invalidating its memoized snapshot.
+        if (_offlinePackageRead) await _offlinePackageRead;
+        const result = await _loadOfflinePackageReadiness_(true);
+        renderMissionList();
+        if (activeMission) checkMissionLegality(activeMission);
+        updateOfflineCacheStatus();
+        if (!result.pack) throw new Error(result.reason || 'No offline package is stored. Connect, authorize, and tap Refresh to download one.');
+        show((downloaded ? 'Package downloaded and saved on this device. ' : 'Stored package loaded. ') +
+          result.pack.missions.length + ' missions. ' +
+          (result.state === 'complete' ? 'Reference validation passed; package remains read-only.' : 'Package incomplete; operational progression remains blocked.') +
+          '\n' + [...new Set([...(result.errors || []), ...(result.missing || [])])].join('\n'));
+      } catch (error) {
+        console.warn('OAuth package refresh failed:', error);
+        show((downloaded ? 'Package saved, but dashboard refresh failed: ' : 'Refresh failed; any previous package is preserved: ') +
+          (error.kind ? error.kind + ': ' : '') + error.message +
+          '\nIf the API action is unavailable, update the existing API deployment to the approved version. For TypeError/Load failed, check connectivity, OAuth access, and browser Console/Network.');
+      } finally {
+        if (button) { button.disabled = false; button.textContent = 'REFRESH'; }
+      }
     }
 
     function refreshOfflineCacheNow() {
+      if (window.__PWA_OAUTH_DEVELOPMENT__) return _refreshOAuthMissionPackage_();
       if (!isServerAvailable()) {
         _loadOfflinePackageReadiness_(true).then(function() {
           renderMissionList();
@@ -29427,7 +29478,7 @@ async function readOfflineMissionPackage_() {
         return;
       }
 
-      if (cachedMissions.length) {
+      if (cachedMissions.length && !window.__PWA_OAUTH_DEVELOPMENT__) {
         render(cachedMissions);
       } else {
         readVerifiedOfflineMissionPackage_().then(function(pack) {
@@ -29436,8 +29487,10 @@ async function readOfflineMissionPackage_() {
             .map(function(entry) { return entry && entry.summary; })
             .filter(function(summary) { return summary && summary.id; });
 
-          if (summaries.length) {
-            render(summaries);
+          const combined = cachedMissions.concat(summaries.filter(summary =>
+            !cachedMissions.some(cached => cached.id === summary.id)));
+          if (combined.length) {
+            render(combined);
           } else {
             const container = document.getElementById('mission-list-container');
             container.textContent = 'Offline and no cached mission list available.';
@@ -29446,8 +29499,11 @@ async function readOfflineMissionPackage_() {
         }).catch(function(err) {
           console.warn('Offline mission package unavailable:', err);
           const container = document.getElementById('mission-list-container');
-          container.textContent = 'Offline and no cached mission list available.';
-          updateOfflineCacheStatus();
+          if (cachedMissions.length) render(cachedMissions);
+          else {
+            container.textContent = 'Offline and no cached mission list available.';
+            updateOfflineCacheStatus();
+          }
         });
       }
     }

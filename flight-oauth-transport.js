@@ -29,7 +29,7 @@
       }
     }
     async function call(action, args) {
-      const methods = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'applyFlightSyncOperation'];
+      const methods = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'applyFlightSyncOperation', 'exportOfflineMissionPackage'];
       if (!methods.includes(action) || !Array.isArray(args)) throw error('Unsupported synchronization request.', 'request');
       if (action === 'applyFlightSyncOperation' &&
           (!config.allowReplay || !readiness?.writesEnabled)) {
@@ -41,6 +41,8 @@
       try {
         response = await request('https://script.googleapis.com/v1/scripts/' + config.deploymentId + ':run', {
           method: 'POST', mode: 'cors', credentials: 'omit',
+          signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(360000) : undefined,
           headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
           body: JSON.stringify({ function: 'pwaOfflineSyncAPI', parameters: [action, args], devMode: false })
         });

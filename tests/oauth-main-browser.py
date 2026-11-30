@@ -47,7 +47,7 @@ with sync_playwright() as pw:
     assert page.evaluate("localStorage.getItem('mba_outbox_v1')") == before
     page.locator("#flight-oauth-leg").fill("OTHER-LEG")
     page.locator("#flight-oauth-baseline").click()
-    page.wait_for_function("document.querySelector('#flight-oauth-status').textContent.includes('not stored')")
+    page.wait_for_function("document.querySelector('#flight-oauth-baseline-status').textContent.includes('not stored')")
     assert page.evaluate("localStorage.getItem('mba_flight_sync_baseline_v1:OTHER-LEG')") is None
     page.evaluate("_registerOfflineShell_()")
     page.wait_for_function("navigator.serviceWorker.controller !== null", timeout=20000)

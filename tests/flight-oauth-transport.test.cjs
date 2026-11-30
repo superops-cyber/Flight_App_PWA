@@ -93,3 +93,23 @@ test('readiness does not permit writes even if the backend flag is enabled', asy
   await assert.rejects(f.transport.call('applyFlightSyncOperation', [{}]), error => error.kind === 'writes-disabled');
   assert.equal(f.requests.length, 1);
 });
+
+test('mission packages use the same authenticated read-only Execution API transport and pause on failure', async () => {
+  const f = fixture();
+  await assert.rejects(f.transport.call('exportOfflineMissionPackage', [7]), error => error.authRequired);
+  assert.equal(f.requests.length, 0);
+  f.grant(); await flush();
+  const transfer = { package: { kind: 'flightapp.offline-package', schemaVersion: 1 },
+    bytes: 42, digest: 'a'.repeat(64), actorKey: 'actor-fixture' };
+  f.respond({ status: 200, payload: { done: true, response: { result: transfer } } });
+  assert.deepEqual(JSON.parse(JSON.stringify(await f.transport.call('exportOfflineMissionPackage', [14]))), transfer);
+  assert.deepEqual(JSON.parse(f.requests[1].options.body), {
+    function: 'pwaOfflineSyncAPI', parameters: ['exportOfflineMissionPackage', [14]], devMode: false
+  });
+  f.respond({ status: 401 });
+  await assert.rejects(f.transport.call('exportOfflineMissionPackage', [7]), error => error.authRequired && error.httpStatus === 401);
+  assert.equal(f.transport.getReadiness(), null);
+  f.offline();
+  await assert.rejects(f.transport.call('exportOfflineMissionPackage', [7]), error => error.kind === 'offline');
+  assert.equal(f.requests.length, 3);
+});

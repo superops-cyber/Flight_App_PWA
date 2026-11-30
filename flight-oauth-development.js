@@ -51,15 +51,28 @@
     transport.authorize();
   });
   recheck.addEventListener('click', () => transport?.checkReady().catch(failure => { status.textContent = failure.message; }));
-  document.getElementById('flight-oauth-baseline').addEventListener('click', async () => {
+  const baselineButton = document.getElementById('flight-oauth-baseline');
+  const baselineStatus = document.getElementById('flight-oauth-baseline-status');
+  baselineButton.addEventListener('click', async () => {
+    const show = message => {
+      baselineStatus.textContent = message;
+      baselineStatus.scrollIntoView({ block: 'nearest' });
+    };
+    show('Reading the authorized baseline. Please keep this page open...');
     const id = document.getElementById('flight-oauth-leg').value.trim();
-    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(id)) { status.textContent = 'Enter an existing activated flightLegId.'; return; }
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(id)) { show('Enter an existing activated flightLegId, not a mission ID.'); return; }
+    baselineButton.disabled = true;
     try {
+      if (!navigator.onLine) throw new Error('Offline. Authorize and retry after reconnecting; local flight data is unchanged.');
       if (!transport?.getReadiness()) throw new Error('Authorize and verify backend readiness first.');
       const result = await transport.call('getFlightSyncBaseline', [id]);
+      if (typeof window._storeFlightSyncBaseline_ !== 'function') throw new Error('App initialization is incomplete. Wait for the dashboard to load and retry.');
       if (!window._storeFlightSyncBaseline_(result, id)) throw new Error('Baseline was not stored. Check pending changes, identity, and local storage.');
-      status.textContent = 'Authorized baseline saved locally for ' + id + '. Live replay remains disabled.';
-    } catch (failure) { status.textContent = (failure.kind ? failure.kind + ': ' : '') + failure.message; }
+      show('Authorized baseline saved locally for ' + id + '. Live replay remains disabled.');
+    } catch (failure) {
+      show('Baseline failed: ' + (failure.kind ? failure.kind + ': ' : '') + failure.message +
+        ' If the API method is unavailable, update the existing API deployment. No pending operations were removed.');
+    } finally { baselineButton.disabled = false; }
   });
   window.__PWA_HTTP_TRANSPORT__ = (action, args) => {
     if (!transport) return Promise.reject(Object.assign(new Error('Authorize with Google first.'), { authRequired: true }));

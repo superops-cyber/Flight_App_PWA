@@ -1,10 +1,11 @@
-const CACHE_NAME = 'flightdeck-shell-v5';
+const CACHE_NAME = 'flightdeck-shell-v6';
 const ASSETS = [
   './index.html',
   './manifest.json',
   './flight-http-transport.js',
   './flight-oauth-transport.js',
   './flight-oauth-development.js',
+  './flight-package-storage.js',
   'https://cdnjs.cloudflare.com/ajax/libs/materialize/1.0.0/css/materialize.min.css',
   'https://cdnjs.cloudflare.com/ajax/libs/materialize/1.0.0/js/materialize.min.js',
   'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css',
