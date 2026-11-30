@@ -1,0 +1,95 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { test } = require('node:test');
+
+const source = fs.readFileSync(path.join(__dirname, '..', 'flight-oauth-transport.js'), 'utf8');
+function fixture() {
+  let callbacks, clock = 1000, online = true, next, expiry;
+  const states = [], requests = [];
+  const context = { window: {}, console: { warn() {} }, setTimeout, clearTimeout };
+  vm.runInNewContext(source, context);
+  const transport = context.window.createFlightOAuthTransport({
+    oauth: { initTokenClient(config) { callbacks = config; return { requestAccessToken() {} }; },
+      hasGrantedAllScopes: () => true },
+    now: () => clock, online: () => online,
+    schedule: callback => { expiry = callback; return 1; }, cancel() {},
+    onState: state => states.push(state),
+    fetch: async (url, options) => {
+      requests.push({ url, options });
+      if (next instanceof Error) throw next;
+      const response = next || { status: 200, payload: { done: true, response: {
+        result: { authenticated: true, protocol: 1, actorKey: 'actor-fixture', writesEnabled: false }
+      } } };
+      return { status: response.status, ok: response.status >= 200 && response.status < 300,
+        text: async () => response.raw || JSON.stringify(response.payload) };
+    }
+  });
+  return { transport, requests, states, callbacks,
+    grant() { callbacks.callback({ access_token: 'test-token', expires_in: 60 }); },
+    expire() { clock += 61000; expiry(); },
+    offline() { online = false; transport.disconnect(); },
+    online() { online = true; },
+    respond(value) { next = value; }
+  };
+}
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test('OAuth uses the verified client, full scopes and deployment, then performs only a readiness read', async () => {
+  const f = fixture();
+  assert.equal(f.requests.length, 0);
+  assert.match(f.callbacks.scope, /https:\/\/mail\.google\.com\//);
+  f.transport.authorize(); f.grant(); await flush();
+  assert.equal(f.transport.getReadiness().writesEnabled, false);
+  const { url, options } = f.requests[0];
+  assert.match(url, /AKfycbwtCZ-J53L9e2254n_KknyocSVwejSU86kfAMOm03lDkPzriojq1k2U6xhIp0Yjjo-Gag:run$/);
+  assert.deepEqual(JSON.parse(options.body), { function: 'pwaOfflineSyncAPI', parameters: ['flightSyncReady', []], devMode: false });
+  assert.equal(options.headers.Authorization, 'Bearer test-token');
+  assert.equal(options.credentials, 'omit');
+  assert.equal(JSON.stringify(f.states).includes('test-token'), false);
+  await assert.rejects(f.transport.call('applyFlightSyncOperation', [{}]), /replay is disabled/);
+  assert.equal(f.requests.length, 1);
+});
+
+test('expiration and offline use pause calls until user reauthorizes, without any storage API', async () => {
+  const f = fixture();
+  f.grant(); await flush();
+  f.expire();
+  await assert.rejects(f.transport.call('getFlightSyncBaseline', ['TEST-1']), error => error.authRequired);
+  assert.equal(f.requests.length, 1);
+  f.offline(); f.transport.authorize();
+  await assert.rejects(f.transport.call('flightSyncReady', []), error => error.kind === 'offline');
+  f.online(); f.grant(); await flush();
+  assert.equal(f.transport.getReadiness().authenticated, true);
+  assert.doesNotMatch(source, /localStorage|indexedDB|sessionStorage/);
+});
+
+test('OAuth denial, HTTP errors, malformed responses, execution errors and failures cannot establish readiness', async () => {
+  const denied = fixture();
+  denied.callbacks.callback({ error: 'access_denied' });
+  assert.equal(denied.transport.getReadiness(), null);
+  assert.equal(denied.requests.length, 0);
+  for (const response of [
+    { status: 401 }, { status: 403, payload: { error: { message: 'Permission denied' } } },
+    { status: 200, payload: { done: true, error: { message: 'Script failed' } } },
+    { status: 200, raw: '<html>Login</html>' },
+    { status: 200, payload: { done: false } },
+    new TypeError('Failed to fetch')
+  ]) {
+    const f = fixture();
+    f.respond(response); f.grant(); await flush();
+    assert.equal(f.transport.getReadiness(), null);
+    assert.equal(f.requests.length, 1);
+  }
+});
+
+test('readiness does not permit writes even if the backend flag is enabled', async () => {
+  const f = fixture();
+  f.respond({ status: 200, payload: { done: true, response: {
+    result: { authenticated: true, protocol: 1, actorKey: 'actor-fixture', writesEnabled: true }
+  } } });
+  f.grant(); await flush();
+  await assert.rejects(f.transport.call('applyFlightSyncOperation', [{}]), error => error.kind === 'writes-disabled');
+  assert.equal(f.requests.length, 1);
+});

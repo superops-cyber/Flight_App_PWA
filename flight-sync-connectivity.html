@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Flight App development connectivity</title>
+</head>
+<body>
+  <h1>Read-only development connectivity test</h1>
+  <p>This page does not load the Pilot App, start replay, or read or change the browser outbox.</p>
+  <p>Use an active Workspace account that can access the Apps Script test deployment.
+    Keep offline sync disabled. If the response cannot be read, use the browser Console and the
+    Network redirect chain to distinguish CSP, CORS, and a Google sign-in or access denial.</p>
+  <p>Source origin: <code id="origin"></code></p>
+  <p>Target: <code id="endpoint"></code></p>
+  <form id="probe">
+    <label>Existing activated test leg ID
+      <input id="leg" required maxlength="100" autocomplete="off">
+    </label>
+    <button>Check connectivity</button>
+  </form>
+  <pre id="result" role="status">No request sent.</pre>
+  <script src="./flight-http-transport.js"></script>
+  <script>
+    const endpoint = 'https://script.google.com/macros/s/AKfycbzSBgYn6sYJUyjva97-cEHtLLsdVV0tazjo4bGV_y_2/dev';
+    const output = document.getElementById('result');
+    const form = document.getElementById('probe');
+    const button = form.querySelector('button');
+    document.getElementById('origin').textContent = location.origin;
+    document.getElementById('endpoint').textContent = endpoint;
+    let cspBlocked = false;
+    window.addEventListener('securitypolicyviolation', event => {
+      if (event.effectiveDirective === 'connect-src' && event.disposition === 'enforce') {
+        cspBlocked = true;
+        output.textContent = 'CSP blocked a connection. Inspect the blocked URL in DevTools.';
+      }
+    });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const leg = document.getElementById('leg').value.trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(leg)) {
+        output.textContent = 'Enter a valid flight leg ID.';
+        return;
+      }
+      button.disabled = true;
+      cspBlocked = false;
+      output.textContent = 'Waiting for an authenticated response...';
+      try {
+        const nonce = crypto.randomUUID();
+        const { data, details } = await window.requestFlightBackend(endpoint, 'flightSyncConnectivityProbe', [nonce, leg]);
+        const response = `HTTP ${details.status}; redirected: ${details.redirected}; final host: ${details.finalHost}`;
+        if (data?.probe !== 'flight-sync-connectivity-v1' || data.nonce !== nonce) {
+          output.textContent = 'Unexpected response: connectivity not proved.\n' + response;
+          return;
+        }
+        if (data.writesEnabled === true && data.outcome === 'writes-enabled') {
+          output.textContent = 'STOP: Offline synchronization writes are enabled on the backend.\n' + response;
+          return;
+        }
+        if (data.writesEnabled !== false) {
+          output.textContent = 'Unexpected response: connectivity not proved.\n' + response;
+          return;
+        }
+        const outcomes = {
+          authorized: 'PASS: Read authenticated JSON and verified authorization for the selected leg.',
+          'staff-denied': 'DENIED: No matching authenticated active staff account.',
+          'staff-unavailable': 'NOT VERIFIED: The active staff directory could not be read.',
+          'leg-denied': 'DENIED: Staff identity passed; access to the selected leg did not.',
+          'leg-unavailable': 'NOT VERIFIED: The selected leg or required sheet schema is unavailable.'
+        };
+        output.textContent = (outcomes[data.outcome] || 'Unknown outcome: connectivity not proved.') + '\n' + response;
+      } catch (error) {
+        if (cspBlocked) return;
+        const details = error.details;
+        output.textContent = details
+          ? `${error.kind}: ${error.message}\nHTTP ${details.status}; redirected: ${details.redirected}; final host: ${details.finalHost}`
+          : error.name === 'TimeoutError' ? 'Timed out before the response could be read.'
+            : `${error.message}\nNo readable response. Check DevTools for CORS, sign-in redirects, or network errors.`;
+      } finally {
+        button.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

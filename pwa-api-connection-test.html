@@ -6,52 +6,131 @@
 <style>
 body{font:16px/1.5 system-ui,-apple-system,sans-serif;max-width:760px;margin:40px auto;padding:0 18px;color:#192638}h1{font-size:1.5rem}button{font:inherit;padding:10px 16px;border-radius:8px;border:1px solid #456;background:#174ea6;color:white;cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f5f9;padding:18px;border-radius:8px;min-height:110px}small{color:#566}code{overflow-wrap:anywhere}.warning{background:#fff5dc;padding:12px;border-radius:8px}
 </style>
-<script src="https://accounts.google.com/gsi/client" async defer></script>
+<script id="gis" src="https://accounts.google.com/gsi/client" defer></script>
 </head>
 <body>
 <h1>Flight App — PWA API Connection Test</h1>
-<p>This test uses your corporate Google account to call the harmless <code>pwaApiConnectionTest()</code> function in the separate Apps Script test deployment. It does not change flight data.</p>
-<p class="warning"><strong>Permission notice:</strong> This copied Apps Script project requests broad permissions, including Gmail, Drive, Sheets, and Calendar. Only proceed if you are authorized to approve these permissions. This test page does not itself read those services; the scopes are requested because they are declared by the copied Apps Script project.</p>
-<p><button id="start" disabled>Loading Google sign-in…</button> <button id="transfer" disabled>Test full offline package transfer</button> <button id="offline">Verify saved package (works offline)</button></p>
-<p><small>Host this file at <code>https://superops-cyber.github.io/Flight_App_PWA/pwa-api-connection-test.html</code>. Opening it as a local file will not work with the configured OAuth JavaScript origin.</small></p>
-<h2>Result</h2><pre id="result">Waiting for sign-in.</pre>
+<p>Authorize with your Google account, then click <strong>Test GAS Connection</strong>. This tests the Apps Script Execution API, not the Pilot App's <code>/dev</code> bridge or sync.</p>
+<p id="probe-description">This test uses your corporate Google account to call the harmless <code>pwaApiConnectionTest()</code> function in the separate Apps Script test deployment. It does not change flight data.</p>
+<p class="warning"><strong>Permission notice:</strong> This page requests the existing <code>openid email profile</code> scopes. Review the Google consent screen and proceed only if authorized. The connection test does not call Gmail, Drive, Sheets, or Calendar.</p>
+<p><button id="start" disabled>Sign in with Google / Authorize</button> <button id="test" disabled>Test GAS Connection</button></p>
+<p><small>Page origin: <code id="origin"></code>. The known OAuth origin is <code>https://superops-cyber.github.io</code>. Localhost works only if registered for this OAuth client. Do not open this as a local file.</small></p>
+<section id="spreadsheet-probe" hidden>
+<h2>Read-only development spreadsheet test</h2>
+<p>Use your existing development Flight App's API Executable deployment ID.
+Restrict that deployment to <strong>Only myself</strong>. The selected probe only reads data,
+but an API Executable can invoke other functions in the project.
+It does not download a package, capture a sync baseline, or replay saved operations.</p>
+<label>Development Flight App API deployment ID <input id="probe-deployment" autocomplete="off"></label>
+<label>Existing activated test flightLegId <input id="probe-leg" maxlength="100" autocomplete="off"></label>
+<p><label>Existing project's complete OAuth scopes (space-separated)
+<textarea id="probe-scopes" rows="4" cols="70" autocomplete="off"></textarea></label></p>
+<p>Copy all scopes from Apps Script <strong>Overview &gt; Project OAuth Scopes</strong>.
+The full project can require write/service scopes even though this probe only reads.
+Do not reduce the project's manifest scopes or omit required scopes for this test.</p>
+<p>A successful result requires an authenticated active staff account assigned to an approved mission,
+one matching Dispatch leg, and one existing LOG_FLIGHTS row with the expected columns.</p>
+</section>
+<section id="package-tools" hidden>
+<p><button id="transfer" disabled>Test full offline package transfer</button> <button id="offline">Verify saved package (works offline)</button></p>
+<p>To test after a transfer, open the Pilot App on the same origin and in the same browser profile. With the backend unavailable, the dashboard reports whether the downloaded package is missing, invalid, incomplete, or validated. The downloaded mission and CG counts describe package coverage, not the legacy cache. Use <strong>Refresh</strong> on the offline dashboard to reread a transfer from another tab. Select a downloaded mission to see the read-only aircraft card; Next must stay disabled even for a validated package. Use a separate test profile to exercise package fallback without existing caches; do not clear operational data or pending saves.</p>
+<p><strong>Local restart and synchronization tests:</strong> The localhost Pilot App never connects to live GAS. In the PWA checkout, run <code>python tests\offline-restart-browser.py</code> or <code>python tests\offline-sync-browser.py</code> (Python Playwright and Microsoft Edge required). Each uses a disposable browser profile. The synchronization test serves a mock API on localhost only. A real downloaded transfer package cannot supply an authenticated flight synchronization baseline.</p>
+</section>
+<h2>Result</h2><pre id="result" role="status">Loading Google Identity Services…</pre>
 <script>
 'use strict';
 const CLIENT_ID='4443926095-89c9cuj6lne2ic79m4bgtoak0ud70ui6.apps.googleusercontent.com';
 const DEPLOYMENT_ID='AKfycbyihTfLVzz4tDs8ozU3OskMPl9lrcF--ATvu1x4RSOMB9es68TRl744nYU1wvKKlvlO';
 // Scope list copied from the test Apps Script project's Project OAuth Scopes screen.
+const spreadsheetProbe=new URLSearchParams(location.search).get('spreadsheet')==='1';
 const SCOPES = 'openid email profile';
 const output=document.getElementById('result');
 const button=document.getElementById('start');
+const testButton=document.getElementById('test');
 const transferButton=document.getElementById('transfer');
 const offlineButton=document.getElementById('offline');
-let requestedFunction='pwaApiConnectionTest';
+const connectivityOnly=spreadsheetProbe||new URLSearchParams(location.search).get('connectivity')==='1';
+document.getElementById('spreadsheet-probe').hidden=!spreadsheetProbe;
+if(spreadsheetProbe)document.querySelector('.warning').textContent=
+ 'Permission notice: authorization requests the complete scopes of your existing development Flight App. These may include write access, email, Drive, and Calendar. Review and approve only if authorized. This page only invokes the read-only spreadsheet probe.';
+if(spreadsheetProbe)document.getElementById('probe-description').textContent=
+ 'This test calls pwaOfflineSyncSpreadsheetTest() in the existing development Flight App project. Synchronization must stay disabled; the probe does not change flight data or the saved queue.';
+document.getElementById('origin').textContent=location.origin;
+document.getElementById('package-tools').hidden=connectivityOnly;
+let token='', expiresAt=0, busy=false, authorizing=false, cspFailure=null;
+let requestedScopes=SCOPES;
 const DB_NAME='flightapp-transfer-test', STORE='packages', KEY='latest';
 function openDb(){return new Promise((resolve,reject)=>{const request=indexedDB.open(DB_NAME,1);request.onupgradeneeded=()=>request.result.createObjectStore(STORE);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});}
 async function storePackage(data){const db=await openDb();try{await new Promise((resolve,reject)=>{const tx=db.transaction(STORE,'readwrite');tx.objectStore(STORE).put(data,KEY);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});}finally{db.close();}}
 async function readPackage(){const db=await openDb();try{return await new Promise((resolve,reject)=>{const tx=db.transaction(STORE,'readonly');const req=tx.objectStore(STORE).get(KEY);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});}finally{db.close();}}
 async function sha256(text){const bytes=new TextEncoder().encode(text);const digest=await crypto.subtle.digest('SHA-256',bytes);return [...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,'0')).join('');}
 async function verifySaved(){try{const saved=await readPackage();if(!saved){show('No saved package. Run the full transfer test online first.');return;}const json=JSON.stringify(saved.package);const bytes=new TextEncoder().encode(json).length;const digest=await sha256(json);show({offlineRead:true,integrityOk:bytes===saved.bytes&&digest===saved.digest,bytes,expectedBytes:saved.bytes,sha256:digest,missionCount:saved.package.missions?.length,ready:saved.package.completeness?.ready,savedAt:saved.savedAt});}catch(err){show({stage:'offline-read',error:String(err)});}}
-offlineButton.addEventListener('click',verifySaved);
+if(!connectivityOnly)offlineButton.addEventListener('click',verifySaved);
 function show(value){output.textContent=typeof value==='string'?value:JSON.stringify(value,null,2)}
-function init(){
- if(!window.google?.accounts?.oauth2){show('Google Identity Services did not load. Check network access and reload.');return}
- const tokenClient=google.accounts.oauth2.initTokenClient({
-  client_id:CLIENT_ID,scope:SCOPES,
-  callback:async response=>{
-   if(response.error){show({stage:'oauth',error:response.error,description:response.error_description});return}
-   // Never print or persist access tokens.
-   show('Google authorization returned a token. Calling '+requestedFunction+'…');
+function updateButtons(){
+ button.disabled=busy||authorizing;
+ testButton.disabled=busy||authorizing||!token;
+ transferButton.disabled=connectivityOnly||testButton.disabled;
+}
+window.addEventListener('securitypolicyviolation',event=>{
+ if(event.disposition!=='enforce')return;
+ let host;
+ try{host=new URL(event.blockedURI).hostname;}catch{return;}
+ if(!['accounts.google.com','script.googleapis.com'].includes(host))return;
+ cspFailure={stage:'csp',directive:event.effectiveDirective,blockedHost:host};
+ show(cspFailure);
+});
+async function runTest(requestedFunction){
+   if(busy||authorizing||(connectivityOnly&&requestedFunction!==(spreadsheetProbe?'pwaOfflineSyncSpreadsheetTest':'pwaApiConnectionTest')))return;
+   let deployment=DEPLOYMENT_ID, parameters=[];
+   if(spreadsheetProbe){
+    deployment=document.getElementById('probe-deployment').value.trim();
+    const leg=document.getElementById('probe-leg').value.trim();
+    if(!/^AKfy[A-Za-z0-9_-]+$/.test(deployment)||! /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(leg)){
+     show({stage:'configuration',error:'Enter the development API deployment ID and an existing test flightLegId.'});return;
+    }
+    parameters=[crypto.randomUUID(),leg];
+   }
+   if(!token||Date.now()>=expiresAt){
+    token='';updateButtons();
+    show({stage:'oauth',error:'Authorization expired or is missing. Click Sign in with Google / Authorize again.'});
+    return;
+   }
+   busy=true;cspFailure=null;updateButtons();
+   show('Calling '+requestedFunction+'…');
    const started=performance.now();
    try{
-    const apiResponse=await fetch('https://script.googleapis.com/v1/scripts/'+encodeURIComponent(DEPLOYMENT_ID)+':run',{
-     method:'POST',headers:{Authorization:'Bearer '+response.access_token,'Content-Type':'application/json'},
-     body:JSON.stringify({function:requestedFunction,parameters:[],devMode:false})
+    const apiResponse=await fetch('https://script.googleapis.com/v1/scripts/'+encodeURIComponent(deployment)+':run',{
+     method:'POST',credentials:'omit',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+     body:JSON.stringify({function:requestedFunction,parameters,devMode:false})
     });
-    const payload=await apiResponse.json();
+    const raw=await apiResponse.text();
     const elapsedMs=Math.round(performance.now()-started);
-    if(requestedFunction!=='pwaOfflinePackageTransferTest'){show({httpStatus:apiResponse.status,ok:apiResponse.ok,response:payload,elapsedMs});return;}
-    if(!apiResponse.ok||payload.error){show({httpStatus:apiResponse.status,elapsedMs,error:payload.error||payload});return;}
+    if(apiResponse.status===401)token='';
+    let payload;
+    try{payload=JSON.parse(raw);}catch{
+     show({stage:'api-response',httpStatus:apiResponse.status,elapsedMs,error:'Expected JSON from scripts.run.',responseText:raw.slice(0,2000)});
+     return;
+    }
+    const executionError=Array.isArray(payload?.error?.details)&&payload.error.details.some(
+     detail=>detail?.['@type']==='type.googleapis.com/google.apps.script.v1.ExecutionError');
+    const stage=executionError||(apiResponse.ok&&payload?.error)?'apps-script-execution'
+     :[401,403].includes(apiResponse.status)?'api-authorization'
+     :!apiResponse.ok?'api-http'
+     :payload?.done===true&&Object.prototype.hasOwnProperty.call(payload.response||{},'result')?'api-result':'api-response';
+    if(spreadsheetProbe&&stage==='api-result'){
+     const result=payload.response.result;
+     const matched=result?.probe==='offline-sync-spreadsheet-v1'&&result.nonce===parameters[0]&&result.flightLegId===parameters[1];
+     const checks=['authenticatedIdentity','developmentSpreadsheet','activeStaff','authorizedLeg','flightLog'];
+     show({stage:matched?'spreadsheet-probe':'unexpected-probe-response',httpStatus:apiResponse.status,
+      resultReceived:true,validated:matched&&result.success===true&&result.writesEnabled===false&&
+       checks.every(key=>result.checks?.[key]===true),response:payload,elapsedMs});
+     return;
+    }
+    if(stage!=='api-result'||requestedFunction==='pwaApiConnectionTest'){
+     show({stage,httpStatus:apiResponse.status,resultReceived:stage==='api-result',response:payload,elapsedMs});
+     return;
+    }
     const result=payload.response?.result;
     if(!result?.package){show({stage:'api-result',elapsedMs,error:'API did not return the full package',responseKeys:Object.keys(payload)});return;}
     const json=JSON.stringify(result.package);
@@ -63,15 +142,56 @@ function init(){
     const storedBytes=new TextEncoder().encode(storedJson).length;
     const storedDigest=await sha256(storedJson);
     show({httpStatus:apiResponse.status,apiOk:apiResponse.ok,elapsedMs,serverReportedBytes:result.bytes,receivedBytes:bytes,serverByteCountMatches:result.bytes===bytes,sha256:digest,storedBytes,storedIntegrityOk:storedBytes===bytes&&storedDigest===digest,missionCount:result.package.missions?.length,packageReady:result.package.completeness?.ready,generationMs:result.generationMs,note:'Turn off network and click Verify saved package to test offline retrieval.'});
-   }catch(err){show({stage:'fetch',error:String(err)})}
-  },
-  error_callback:error=>show({stage:'google_sign_in_popup',error:error.type||String(error)})
- });
- button.disabled=false;button.textContent='Sign in and test API';transferButton.disabled=false;
- button.addEventListener('click',()=>{requestedFunction='pwaApiConnectionTest';show('Opening Google authorization…');tokenClient.requestAccessToken({prompt:'consent'});});
- transferButton.addEventListener('click',()=>{requestedFunction='pwaOfflinePackageTransferTest';show('Opening Google authorization for full package transfer…');tokenClient.requestAccessToken({prompt:'consent'});});
+   }catch(err){
+    show(cspFailure||{stage:connectivityOnly?'transport':'transport-or-transfer',error:String(err),
+     hint:'If no HTTP status is shown, check Console and Network for CORS/preflight, CSP, or network errors.'});
+   }finally{busy=false;updateButtons();}
 }
-let attempts=0;const wait=setInterval(()=>{attempts++;if(window.google?.accounts?.oauth2){clearInterval(wait);init()}else if(attempts>50){clearInterval(wait);show('Google Identity Services could not load. Check your connection and reload.')}},100);
+function init(){
+ const oauth=window.google?.accounts?.oauth2;
+ if(!oauth){show(cspFailure||{stage:'gis-load',error:'Google Identity Services did not initialize. Check DevTools and reload.'});return;}
+ const fail=(stage,error,description)=>{
+  authorizing=false;updateButtons();show(cspFailure||{stage,error,description});
+ };
+ let client;
+ try{
+  client=oauth.initTokenClient({
+   client_id:CLIENT_ID,scope:SCOPES,
+   callback:response=>{
+    if(response.error){fail('oauth',response.error,response.error_description);return;}
+    const lifetime=Number(response.expires_in);
+    if(!response.access_token||!Number.isFinite(lifetime)||lifetime<=0||!oauth.hasGrantedAllScopes(response,...requestedScopes.split(' '))){
+     fail('oauth','Google did not grant the requested scopes or return a usable token.');return;
+    }
+    token=response.access_token;expiresAt=Date.now()+lifetime*1000;
+    authorizing=false;updateButtons();
+    show('Google authorization complete. Click Test GAS Connection. No Apps Script request has been sent yet.');
+   },
+   error_callback:error=>fail('oauth-popup',error.type||'unknown','Allow Google sign-in pop-ups. If Google shows an error page, report its error code and this page’s origin.')
+  });
+ }catch(error){show({stage:'oauth-init',error:String(error)});return;}
+ button.addEventListener('click',()=>{
+  requestedScopes=SCOPES;
+  if(spreadsheetProbe){
+   const projectScopes=document.getElementById('probe-scopes').value.trim().split(/\s+/).filter(Boolean);
+   if(!projectScopes.length||projectScopes.some(scope=>!/^https:\/\/www\.googleapis\.com\/auth\/[A-Za-z0-9._/-]+$/.test(scope)&&!['openid','email','profile','https://mail.google.com/'].includes(scope))){
+    show({stage:'configuration',error:'Paste the complete Project OAuth Scopes list before authorizing.'});return;
+   }
+   requestedScopes=[...new Set([...SCOPES.split(' '),...projectScopes])].join(' ');
+  }
+  token='';cspFailure=null;authorizing=true;updateButtons();
+  show('Waiting for Google authorization. Complete sign-in in the pop-up; there is no page-imposed timeout. If Google leaves an error page open, close it and reload to retry.');
+  try{client.requestAccessToken({prompt:'select_account',scope:requestedScopes});}
+  catch(error){fail('oauth-popup',String(error));}
+ });
+ testButton.addEventListener('click',()=>runTest(spreadsheetProbe?'pwaOfflineSyncSpreadsheetTest':'pwaApiConnectionTest'));
+ if(!connectivityOnly)transferButton.addEventListener('click',()=>runTest('pwaOfflinePackageTransferTest'));
+ updateButtons();
+ show('Click Sign in with Google / Authorize to begin.');
+}
+const gis=document.getElementById('gis');
+gis.addEventListener('load',init,{once:true});
+gis.addEventListener('error',()=>show(cspFailure||{stage:'gis-load',error:'Could not load Google Identity Services. Check DevTools Console and Network.'}),{once:true});
 </script>
 </body>
 </html>

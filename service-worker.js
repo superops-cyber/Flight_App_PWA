@@ -1,19 +1,22 @@
-const CACHE_NAME = 'flightdeck-cache-v1';
+const CACHE_NAME = 'flightdeck-shell-v5';
 const ASSETS = [
-  'index.html',
-  'manifest.json',
+  './index.html',
+  './manifest.json',
+  './flight-http-transport.js',
+  './flight-oauth-transport.js',
+  './flight-oauth-development.js',
   'https://cdnjs.cloudflare.com/ajax/libs/materialize/1.0.0/css/materialize.min.css',
-  'https://fonts.googleapis.com/icon?family=Material+Icons',
-  'https://cdnjs.cloudflare.com/ajax/libs/materialize/1.0.0/js/materialize.min.js'
+  'https://cdnjs.cloudflare.com/ajax/libs/materialize/1.0.0/js/materialize.min.js',
+  'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css',
+  'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'
 ];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(ASSETS);
-    })
+    caches.open(CACHE_NAME).then(cache => cache.addAll(ASSETS.map(url => new Request(
+      new URL(url, self.registration.scope), { cache: 'reload', mode: 'cors' }
+    )))).then(() => self.skipWaiting())
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', (e) => {
@@ -21,25 +24,27 @@ self.addEventListener('activate', (e) => {
     caches.keys().then((keys) => {
       return Promise.all(
         keys.map((key) => {
-          if (key !== CACHE_NAME) {
+          if (key !== CACHE_NAME && (key === 'flightdeck-cache-v1' || key.startsWith('flightdeck-shell-'))) {
             return caches.delete(key);
           }
         })
       );
-    })
+    }).then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener('fetch', (e) => {
-  // Let the browser handle standard POST fetch requests directly (GAS backend)
-  if (e.request.method === 'POST') {
+  if (e.request.method !== 'GET') return;
+  const shellUrl = new URL('./index.html', self.registration.scope);
+  const url = new URL(e.request.url);
+  const scope = new URL(self.registration.scope);
+  const shellNavigation = e.request.mode === 'navigate' && url.origin === scope.origin &&
+    (url.pathname === scope.pathname || url.pathname === shellUrl.pathname);
+  if (shellNavigation) {
+    e.respondWith(caches.open(CACHE_NAME).then(async cache => (await cache.match(shellUrl.href)) || fetch(e.request)));
     return;
   }
-  
-  e.respondWith(
-    caches.match(e.request).then((cachedResponse) => {
-      return cachedResponse || fetch(e.request);
-    }).catch(() => fetch(e.request))
-  );
+  if (ASSETS.some(asset => new URL(asset, scope).href === url.href)) {
+    e.respondWith(caches.open(CACHE_NAME).then(async cache => (await cache.match(e.request)) || fetch(e.request)));
+  }
 });
