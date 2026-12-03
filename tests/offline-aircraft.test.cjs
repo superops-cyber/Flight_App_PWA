@@ -107,6 +107,7 @@ function harness({ saved, mission, aircraft, liveAircraft, beforeRead, ready = t
   const originalGet = context.document.getElementById;
   context.document.getElementById = id => labels[id] || originalGet(id);
   vm.createContext(context);
+  vm.runInContext(readFileSync(path.join(root, 'flight-package-storage.js'), 'utf8'), context);
   vm.runInContext(code, context);
   const actualCheck = context.checkMissionLegality;
   let checks = 0;

@@ -37,6 +37,7 @@ one matching Dispatch leg, and one existing LOG_FLIGHTS row with the expected co
 <p><strong>Local restart and synchronization tests:</strong> The localhost Pilot App never connects to live GAS. In the PWA checkout, run <code>python tests\offline-restart-browser.py</code> or <code>python tests\offline-sync-browser.py</code> (Python Playwright and Microsoft Edge required). Each uses a disposable browser profile. The synchronization test serves a mock API on localhost only. A real downloaded transfer package cannot supply an authenticated flight synchronization baseline.</p>
 </section>
 <h2>Result</h2><pre id="result" role="status">Loading Google Identity Services…</pre>
+<script src="./flight-package-storage.js"></script>
 <script>
 'use strict';
 const CLIENT_ID='4443926095-89c9cuj6lne2ic79m4bgtoak0ud70ui6.apps.googleusercontent.com';
@@ -59,12 +60,12 @@ document.getElementById('origin').textContent=location.origin;
 document.getElementById('package-tools').hidden=connectivityOnly;
 let token='', expiresAt=0, busy=false, authorizing=false, cspFailure=null;
 let requestedScopes=SCOPES;
-const DB_NAME='flightapp-transfer-test', STORE='packages', KEY='latest';
-function openDb(){return new Promise((resolve,reject)=>{const request=indexedDB.open(DB_NAME,1);request.onupgradeneeded=()=>request.result.createObjectStore(STORE);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});}
+const STORE='packages', KEY='latest';
+function openDb(){return window.openFlightPackageDatabase();}
 async function storePackage(data){const db=await openDb();try{await new Promise((resolve,reject)=>{const tx=db.transaction(STORE,'readwrite');tx.objectStore(STORE).put(data,KEY);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});}finally{db.close();}}
 async function readPackage(){const db=await openDb();try{return await new Promise((resolve,reject)=>{const tx=db.transaction(STORE,'readonly');const req=tx.objectStore(STORE).get(KEY);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});}finally{db.close();}}
 async function sha256(text){const bytes=new TextEncoder().encode(text);const digest=await crypto.subtle.digest('SHA-256',bytes);return [...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,'0')).join('');}
-async function verifySaved(){try{const saved=await readPackage();if(!saved){show('No saved package. Run the full transfer test online first.');return;}const json=JSON.stringify(saved.package);const bytes=new TextEncoder().encode(json).length;const digest=await sha256(json);show({offlineRead:true,integrityOk:bytes===saved.bytes&&digest===saved.digest,bytes,expectedBytes:saved.bytes,sha256:digest,missionCount:saved.package.missions?.length,ready:saved.package.completeness?.ready,savedAt:saved.savedAt});}catch(err){show({stage:'offline-read',error:String(err)});}}
+async function verifySaved(){try{const saved=await readPackage();if(!saved){show('No saved package. Run the full transfer test online first.');return;}const verified=await window.verifyFlightPackageIntegrity(saved);show({offlineRead:true,integrityOk:true,...verified.diagnostics,missionCount:verified.pack.missions?.length,ready:verified.pack.completeness?.ready,savedAt:saved.savedAt});}catch(err){show({stage:'offline-read',error:String(err)});}}
 if(!connectivityOnly)offlineButton.addEventListener('click',verifySaved);
 function show(value){output.textContent=typeof value==='string'?value:JSON.stringify(value,null,2)}
 function updateButtons(){

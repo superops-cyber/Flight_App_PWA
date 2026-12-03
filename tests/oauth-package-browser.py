@@ -32,7 +32,7 @@ for mission, reg in [("ADS26-002", "PR-EIB"), ("ADS26-011", "PT-KPS")]:
         "legs": {fid: {"envelopeRef": "C206", "dispatchStatus": "APPROVED"}}
     })
 serialized = json.dumps(PACKAGE, separators=(",", ":"), ensure_ascii=False).encode()
-TRANSFER = {"package": PACKAGE, "bytes": len(serialized), "digest": hashlib.sha256(serialized).hexdigest(),
+TRANSFER = {"json": serialized.decode(), "bytes": len(serialized), "digest": hashlib.sha256(serialized).hexdigest(),
             "actorKey": "test-actor"}
 
 with tempfile.TemporaryDirectory(prefix="flightapp-package-") as profile, sync_playwright() as pw:

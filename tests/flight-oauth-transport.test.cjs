@@ -99,7 +99,7 @@ test('mission packages use the same authenticated read-only Execution API transp
   await assert.rejects(f.transport.call('exportOfflineMissionPackage', [7]), error => error.authRequired);
   assert.equal(f.requests.length, 0);
   f.grant(); await flush();
-  const transfer = { package: { kind: 'flightapp.offline-package', schemaVersion: 1 },
+  const transfer = { json: '{"kind":"flightapp.offline-package","schemaVersion":1}',
     bytes: 42, digest: 'a'.repeat(64), actorKey: 'actor-fixture' };
   f.respond({ status: 200, payload: { done: true, response: { result: transfer } } });
   assert.deepEqual(JSON.parse(JSON.stringify(await f.transport.call('exportOfflineMissionPackage', [14]))), transfer);
