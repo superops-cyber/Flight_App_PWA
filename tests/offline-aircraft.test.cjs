@@ -12,6 +12,9 @@ const functions = [
   '_tab1MissionForAccept_', 'tab1AcceptMissionThenAdvance', '_offfltNormalizeReg_',
   'switchTab', 'nextTab', 'updateFooterButton', 'readOfflineMissionPackage_',
   '_verifyOfflineMissionPackage_', '_loadOfflinePackageReadiness_', 'readVerifiedOfflineMissionPackage_',
+  '_packageMissionEntry_', '_packageLegData_', '_packageWbPayload_', '_packagePerformanceSetup_',
+  '_isLegComplete_', '_reconcileScheduledMissionStatusFromLegs_',
+  '_perfSurfaceNorm', '_perfResolveSurfaceValue_',
   '_inspectOfflinePackage_', '_renderDownloadedPackageReadiness_', '_setReadinessDot_', '_recomputeOverallReadiness_',
   '_parseCoordinate', '_tab1AircraftAllowsProgress_', '_offlinePackageAircraft_', 'checkMissionLegality',
   'initiateBriefing', 'OLD_initiateBriefing'
@@ -149,7 +152,7 @@ test('verified package renders both aircraft via normalized startup and raw-reco
     const h = harness({ saved: signed(fixture()) });
     h.select(id);
     assert.equal(h.next.disabled, true);
-    await until(() => h.area.innerHTML.includes('READ-ONLY TEST'));
+    await until(() => h.area.innerHTML.includes('DOWNLOADED SNAPSHOT'));
     for (const label of [reg, 'SERVICEABLE', 'not flight-ready', ...values]) assert.ok(h.area.innerHTML.includes(label), label);
     assert.deepEqual(h.reads, ['latest']);
     h.context.updateFooterButton(1);
@@ -190,7 +193,7 @@ test('either package-sourced mission or package-sourced aircraft stays read-only
     { aircraft: [{ reg: 'PR-EIB', techStatus: 'SERVICEABLE' }] }]) {
     const h = harness({ saved, ...options });
     h.select(id);
-    await until(() => h.area.innerHTML.includes('READ-ONLY TEST'));
+    await until(() => h.area.innerHTML.includes('DOWNLOADED SNAPSHOT'));
     assert.equal(h.next.disabled, true);
     h.assertUntouched();
   }
@@ -287,7 +290,7 @@ function completeFixture() {
   return pkg;
 }
 
-test('one shared load classifies and renders the four package states; no package-only path enters Briefing', async () => {
+test('one shared load classifies four package states; legacy packages without pilot authorization stay blocked', async () => {
   const incomplete = completeFixture();
   incomplete.completeness.ready = false;
   incomplete.completeness.missionResults[0] = { missionId: 'ADS26-002', ready: false, missing: ['Missing runway references'] };
@@ -302,7 +305,7 @@ test('one shared load classifies and renders the four package states; no package
     h.context._renderDownloadedPackageReadiness_();
     h.select('ADS26-002');
     const result = await h.context._loadOfflinePackageReadiness_();
-    await until(() => h.area.textContent.includes('could not be verified') || h.area.innerHTML.includes('READ-ONLY TEST'));
+    await until(() => h.area.textContent.includes('could not be verified') || h.area.innerHTML.includes('DOWNLOADED SNAPSHOT'));
     assert.equal(result.state, state);
     assert.ok(h.labels['offline-package-report'].textContent.includes(label));
     if (result.pack) {
@@ -328,6 +331,47 @@ test('one shared load classifies and renders the four package states; no package
     assert.equal(h.next.disabled, true);
     h.assertUntouched();
   }
+});
+
+test('authorized complete packages accept APPROVED and IN-FLIGHT, but not unapproved missions or missing completed logs', async () => {
+  for (const status of ['APPROVED', 'IN-FLIGHT', 'PENDING', 'CANCELLED']) {
+    const pkg = completeFixture();
+    pkg.exportedFor = 'pilot@example.org';
+    for (const entry of pkg.missions) {
+      entry.detail.status = status;
+      for (const leg of Object.values(entry.legs)) {
+        leg.authorizedFor = pkg.exportedFor;
+        // A mission-wide IN-FLIGHT status does not activate every future leg.
+        leg.dispatchStatus = 'IN-FLIGHT';
+      }
+    }
+    const h = harness({ saved: signed(pkg), ready: false });
+    h.select('ADS26-002');
+    await h.context._loadOfflinePackageReadiness_();
+    await until(() => h.area.innerHTML.includes('DOWNLOADED SNAPSHOT'));
+    assert.equal(h.context._missionProgressBlock_(), ['APPROVED', 'IN-FLIGHT'].includes(status) ? '' : 'Mission has not been approved.');
+    const future = pkg.missions[0].legs['ADS26-002-01'];
+    future.dispatchStatus = 'COMPLETE';
+    assert.ok(h.context._inspectOfflinePackage_(pkg).missing.includes('flight-log baselines'));
+    h.assertUntouched();
+  }
+});
+
+test('mission rollup stays approved through taxi, in-flight through remaining legs, and complete after all land', () => {
+  const { context: ctx } = harness();
+  const mission = { status: 'APPROVED', legs: [
+    { logStatus: 'DEPARTED', bracesRelease: '2026-11-06T09:00:00Z' }, { logStatus: 'PENDING' }
+  ] };
+  assert.equal(ctx._reconcileScheduledMissionStatusFromLegs_(mission).status, 'APPROVED');
+  mission.legs[0].airborne = '2026-11-06T09:05:00Z';
+  assert.equal(ctx._reconcileScheduledMissionStatusFromLegs_(mission).status, 'IN-FLIGHT');
+  mission.legs[0].landed = '2026-11-06T10:00:00Z';
+  assert.equal(ctx._reconcileScheduledMissionStatusFromLegs_(mission).status, 'IN-FLIGHT');
+  assert.equal(ctx._reconcileScheduledMissionStatusFromLegs_(mission).legsFlown, 1);
+  mission.legs[1].landed = '2026-11-06T11:00:00Z';
+  assert.equal(ctx._reconcileScheduledMissionStatusFromLegs_(mission).status, 'COMPLETE');
+  // Summary completion must not prematurely switch the pilot out of Arrival/Log.
+  assert.equal(mission.legs[0].logStatus, 'DEPARTED');
 });
 
 test('valid digest and ready flag do not excuse malformed schema or unusable references', async () => {

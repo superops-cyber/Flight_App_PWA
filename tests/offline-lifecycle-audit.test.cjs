@@ -57,6 +57,7 @@ function client(dir, options = {}) {
     flightSyncCompleted: false, flightSyncRetryTimer: null, flightSyncRetryCount: 0,
     _refreshFlightSyncReview_() {},
     _restoringFlightDraft: false, _recoveredReleaseNeedsReview: '', _isLocalFlightTest_: () => false,
+    _offlinePackageSnapshot: { state: 'absent' }, _tab1AircraftCheck: null, _packageLegData_: () => null,
     missionCacheKey: id => 'mission:' + id,
     _missionProgressBlock_: () => options.blocked ? 'Not ready' : '',
     checkMissionLegality: (id, done) => done(),

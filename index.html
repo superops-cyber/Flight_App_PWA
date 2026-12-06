@@ -7,7 +7,7 @@
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
   <link href="https://cdnjs.cloudflare.com/ajax/libs/materialize/1.0.0/css/materialize.min.css" rel="stylesheet">
-  <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
+  <link href="./material-icons.css" rel="stylesheet">
   <link rel="manifest" href="./manifest.json">
   <style>
 /* NAVIGATION STEPPER (Top) */
@@ -2622,6 +2622,10 @@ window.tab2LoadAircraftThenAdvance = function() {
     if (window.M) M.toast({ html: 'No mission loaded in briefing', classes: 'orange' });
     return;
   }
+  if (_tab1AircraftCheck?.packageBacked && !_packageLegData_(window.activeLegFlightId)?.flightLog) {
+    if (window.M) M.toast({ html: 'This future leg has no activated flight-log record. Activate it online and download again before loading the aircraft offline.', classes: 'orange', displayLength: 6000 });
+    return;
+  }
   // Safeguard: require at least some fuel in tanks before advancing
   if (!window.validateFuelAtLeastOneTank()) {
     if (window.M) M.toast({ html: 'Please enter fuel in at least one tank before loading aircraft', classes: 'orange', displayLength: 3000 });
@@ -4216,6 +4220,13 @@ function wbFindCachedEnvelopeForAircraft_(aircraftReg) {
 
   const target = String(aircraftReg || '').trim().toUpperCase();
   if (!target) return [];
+  const packageEntry = _packageMissionEntry_(activeMission);
+  if (_offlinePackageSnapshot?.state === 'complete' &&
+      _offfltNormalizeReg_(packageEntry?.detail?.acft) === _offfltNormalizeReg_(target)) {
+    const leg = _packageLegData_(window.activeLegFlightId);
+    const envelope = _offlinePackageSnapshot.pack.references.envelopes?.[leg?.envelopeRef];
+    if (envelope) return wbNormalizeEnvelope_(envelope);
+  }
 
   try {
     const keys = Object.keys(localStorage || {});
@@ -6825,6 +6836,11 @@ window.setupWB = async function(flightId) {
         applyWBPayload_(cachedPayload);
         return;
       }
+      const packagePayload = _packageWbPayload_(flightId);
+      if (packagePayload) {
+        applyWBPayload_(packagePayload);
+        return;
+      }
       if (offlinePayload) {
         cacheWBPayload_(flightId, offlinePayload);
         applyWBPayload_(offlinePayload);
@@ -8406,6 +8422,16 @@ window.tab3ClearForNextLeg = function() {
 
   // Interpolates multiplier if exact match not found
   function _perfNearestMultiplier_(rows, keyNames, target, valueNames, fallback) {
+    if (keyNames.length === 1 && keyNames[0] === 'HUMIDITY') {
+      const categories = (rows || []).filter(r => /^(LESS|MORE) THAN 80%$/i.test(String(r.HUMIDITY || '').trim()));
+      if (categories.length) {
+        const label = target < 80 ? 'LESS THAN 80%' : 'MORE THAN 80%';
+        const row = categories.find(r => String(r.HUMIDITY).trim().toUpperCase() === label);
+        const factor = row && Number(row.HUMIDITY_FACTOR);
+        if (!Number.isFinite(factor) || factor <= 0) throw new Error('Missing humidity factor: ' + label);
+        return factor;
+      }
+    }
     const points = [];
     (rows || []).forEach(r => {
       const keyRaw = _perfCalcValue(r, keyNames, '');
@@ -8847,6 +8873,11 @@ window.tab3ClearForNextLeg = function() {
 
     _bindPerfLiveHandlers();
 
+    const packageSetup = _packagePerformanceSetup_(window.performanceTab4.fromIcao, window.performanceTab4.aircraftType);
+    if (!isServerAvailable() && packageSetup) {
+      applyPerformanceSetupData_(packageSetup);
+      return;
+    }
     const cachedSetup = readCachedPerformanceSetup_(window.performanceTab4.fromIcao || '', window.performanceTab4.aircraftType || '');
     const localSetup = buildLocalPerformanceSetup_(window.performanceTab4.fromIcao || '');
 
@@ -10938,7 +10969,7 @@ window.tab3ClearForNextLeg = function() {
         btn.disabled = true;
         btn.classList.add('released');
       }
-      if (window.M) M.toast({ html: 'Brakes released. Flight is now In-Flight.', classes: 'green', displayLength: 6000 });
+      if (window.M) M.toast({ html: 'Brakes released. Ready for takeoff.', classes: 'green', displayLength: 6000 });
       try { window.activeLegFlightId = String(payload.flightLegId || ''); } catch (e) {}
       switchTab(6);
     };
@@ -16279,7 +16310,19 @@ window.tab3ClearForNextLeg = function() {
     };
 
     // Always initialize immediately from mission leg data so Tab 6 never renders blank.
-    initializeEnroute(null, missionSeedRoute);
+    let packageFuel = null;
+    const localLog = _pendingFlightLog_(flightLegId);
+    if (localLog.actualLoadJSON) {
+      try {
+        const load = JSON.parse(localLog.actualLoadJSON);
+        if (load.tanks) packageFuel = { ...load.tanks, tankKeys: load.tankKeys || Object.keys(load.tanks),
+          activeMain: load.activeMain, ambosEnabled: load.ambosEnabled };
+      } catch (error) {
+        console.warn('Saved enroute fuel could not be read:', error);
+        _flightRecoveryMessage_('Saved enroute fuel is invalid. Review tank quantities before continuing.');
+      }
+    }
+    initializeEnroute(packageFuel, _packageLegData_(flightLegId)?.route || missionSeedRoute);
 
     if (flightLegId && isServerAvailable() && window.google && google.script && google.script.run) {
 
@@ -17055,6 +17098,16 @@ window.tab3ClearForNextLeg = function() {
   }
 
   function _arr7Nearest(rows, keyNames, target, valueNames, fallback) {
+    if (keyNames.length === 1 && keyNames[0] === 'HUMIDITY') {
+      const categories = (rows || []).filter(r => /^(LESS|MORE) THAN 80%$/i.test(String(r.HUMIDITY || '').trim()));
+      if (categories.length) {
+        const label = target < 80 ? 'LESS THAN 80%' : 'MORE THAN 80%';
+        const row = categories.find(r => String(r.HUMIDITY).trim().toUpperCase() === label);
+        const factor = row && Number(row.HUMIDITY_FACTOR);
+        if (!Number.isFinite(factor) || factor <= 0) throw new Error('Missing humidity factor: ' + label);
+        return factor;
+      }
+    }
     const points = [];
     (rows || []).forEach(function(r) {
       const k = parseFloat(_arr7Val(r, keyNames, ''));
@@ -18797,6 +18850,11 @@ window.tab3ClearForNextLeg = function() {
       return;
     }
 
+    const packageSetup = _packagePerformanceSetup_(window.arrival7.toIcao, window.arrival7.aircraftType);
+    if (!isServerAvailable() && packageSetup) {
+      _arr7ApplySetup(packageSetup);
+      return;
+    }
     const cachedSetup = _arr7ReadCachedPerfSetup(window.arrival7.toIcao);
     const appDataSetup = _arr7BuildSetupFromAppData(window.arrival7.toIcao);
 
@@ -26409,13 +26467,23 @@ function _rbcHandlePhotoFile(file) {
 
     function _isMissionReadyForLock_() {
       const s = window._readinessState || {};
-      return s.missions === 'ok' && s.cg === 'ok' && s.unknown === 'ok';
+      return (s.missions === 'ok' && s.cg === 'ok' && s.unknown === 'ok') ||
+        _offlinePackageSnapshot?.state === 'complete';
     }
 
     function _missionProgressBlock_() {
       if (!activeMission) return 'Select a mission first.';
       if (_tab1AircraftCheck?.missionId === activeMission && _tab1AircraftCheck.packageBacked) {
-        return 'Downloaded package is read-only. Operational progression is not enabled.';
+        const entry = _packageMissionEntry_(activeMission);
+        if (_offlinePackageSnapshot?.state !== 'complete') return 'Downloaded package is incomplete or invalid.';
+        if (!entry || !entry.detail?.legs?.length || !entry.detail.legs.every(leg =>
+          entry.legs?.[leg.flightLegId]?.authorizedFor &&
+          entry.legs[leg.flightLegId].authorizedFor === _offlinePackageSnapshot.pack.exportedFor)) {
+          return 'This package does not authorize the downloaded mission for this pilot. Download an authorized package.';
+        }
+        if (!['APPROVED', 'IN-FLIGHT', 'IN FLIGHT', 'DEPARTED'].includes(String(entry.detail.status || '').toUpperCase())) {
+          return 'Mission has not been approved.';
+        }
       }
       if (!_isMissionReadyForLock_()) return 'Offline pack not ready.';
       if (!_tab1AircraftAllowsProgress_()) return 'Aircraft status does not permit progression.';
@@ -27056,7 +27124,7 @@ function _rbcHandlePhotoFile(file) {
         if (!result.pack) throw new Error(result.reason || 'No offline package is stored. Connect, authorize, and tap Refresh to download one.');
         show((downloaded ? 'Package downloaded and saved on this device. ' : 'Stored package loaded. ') +
           result.pack.missions.length + ' missions. ' +
-          (result.state === 'complete' ? 'Reference validation passed; package remains read-only.' : 'Package incomplete; operational progression remains blocked.') +
+          (result.state === 'complete' ? 'Reference validation passed; pilot authorization and aircraft checks still apply. Live synchronization remains disabled.' : 'Package incomplete; operational progression remains blocked.') +
           '\n' + [...new Set([...(result.errors || []), ...(result.missing || [])])].join('\n') +
           (integrityDiagnostics ? '\nExpected/received UTF-8 bytes: ' + integrityDiagnostics.expectedBytes + '/' +
             integrityDiagnostics.receivedBytes + '. Expected/received SHA-256: ' + integrityDiagnostics.expectedSha256 +
@@ -27418,7 +27486,7 @@ function _rbcHandlePhotoFile(file) {
       };
 
       _tab1MissionForAccept_(activeMission, function(mission, pack) {
-        finish(!!mission && !pack);
+        finish(!!mission);
       }, function(err) {
         console.warn('Mission load for accept failed', err);
         M.toast({ html: 'Mission could not be opened', classes: 'orange', displayLength: 2500 });
@@ -28676,7 +28744,7 @@ function _rbcHandlePhotoFile(file) {
     }
 
     function _pendingFlightLog_(legId) {
-      const log = {};
+      const log = { ...(_packageLegData_(legId)?.flightLog || {}) };
       for (const item of _queuedLegActions_(legId)) {
         const row = item.args[0];
         switch (item.method) {
@@ -28695,6 +28763,10 @@ function _rbcHandlePhotoFile(file) {
 
     function _resumeOfflineFlight_() {
       if (activeMission || isServerAvailable()) return;
+      if (!_offlinePackageSnapshot && !cacheGet(OFFLINE_CACHE_KEYS.DROPDOWN_DATA)) {
+        _loadOfflinePackageReadiness_().then(_resumeOfflineFlight_);
+        return;
+      }
       let saved;
       try {
         saved = JSON.parse(localStorage.getItem(ACTIVE_FLIGHT_KEY) || 'null');
@@ -29012,6 +29084,10 @@ function _rbcHandlePhotoFile(file) {
         if (window.M) M.toast({ html: progressBlock, classes: 'orange', displayLength: 3200 });
         return false;
       }
+      if (tabNum > 2 && _tab1AircraftCheck?.packageBacked && !_packageLegData_(window.activeLegFlightId)?.flightLog) {
+        if (window.M) M.toast({ html: 'This leg requires online activation and a new package download before offline flight saves.', classes: 'orange', displayLength: 5000 });
+        return false;
+      }
       if (currentTab <= 5 && tabNum > 5 && _recoveredReleaseNeedsReview &&
           _recoveredReleaseNeedsReview === window.activeLegFlightId) {
         if (window.M) M.toast({ html: 'Reopen Weight & Balance and recalculate takeoff performance before proceeding.', classes: 'orange' });
@@ -29178,6 +29254,37 @@ async function readOfflineMissionPackage_() {
       return (await window.verifyFlightPackageIntegrity(saved)).pack;
     }
 
+    function _packageMissionEntry_(missionId) {
+      return _offlinePackageSnapshot?.pack?.missions?.find(entry =>
+        String(entry.summary?.id || '') === String(missionId || '')) || null;
+    }
+
+    function _packageLegData_(flightLegId) {
+      if (_offlinePackageSnapshot?.state !== 'complete') return null;
+      const pack = _offlinePackageSnapshot.pack;
+      for (const entry of pack.missions) {
+        const leg = entry.legs?.[flightLegId];
+        if (leg && leg.authorizedFor && leg.authorizedFor === pack.exportedFor) return leg;
+      }
+      return null;
+    }
+
+    function _packageWbPayload_(flightLegId) {
+      const leg = _packageLegData_(flightLegId);
+      if (!leg?.wb) return null;
+      const refs = _offlinePackageSnapshot.pack.references;
+      return structuredClone({ ...leg.wb, ...refs.wbConfigurations[leg.wbConfigurationRef],
+        envelopeData: refs.envelopes[leg.envelopeRef] });
+    }
+
+    function _packagePerformanceSetup_(icao, aircraftType) {
+      if (!_packageLegData_(window.activeLegFlightId)) return null;
+      const refs = _offlinePackageSnapshot.pack.references;
+      const key = String(icao || '').trim().toUpperCase() + '|' + String(aircraftType || '').trim().toUpperCase();
+      const setup = Object.entries(refs.performanceSetups || {}).find(([name]) => name.toUpperCase() === key)?.[1];
+      return setup ? structuredClone({ ...setup, calcReference: refs.performanceReferences[setup.performanceReference] }) : null;
+    }
+
     function _loadOfflinePackageReadiness_(refresh) {
       if (_offlinePackageRead) return _offlinePackageRead;
       if (_offlinePackageSnapshot && !refresh) return Promise.resolve(_offlinePackageSnapshot);
@@ -29186,6 +29293,10 @@ async function readOfflineMissionPackage_() {
       ).catch(error => ({ state: 'invalid', reason: error.message || String(error) })).then(result => {
         _offlinePackageSnapshot = result;
         _offlinePackageRead = null;
+        if (result.state === 'complete' && !isServerAvailable()) {
+          appData = { ...appData, ...structuredClone(result.pack.references.startup) };
+          window.appData = appData;
+        }
         _recomputeOverallReadiness_();
         return result;
       });
@@ -29276,7 +29387,8 @@ async function readOfflineMissionPackage_() {
           }
           const status = norm(data.dispatchStatus);
           if (!['APPROVED', 'IN-FLIGHT', 'IN FLIGHT', 'DEPARTED', 'FLOWN', 'COMPLETE', 'COMPLETED'].includes(status)) missing.add('leg approval status');
-          if ((status !== 'APPROVED' || (norm(leg.logStatus) && norm(leg.logStatus) !== 'PENDING') || data.flightLog != null) &&
+          if (((norm(leg.logStatus) && norm(leg.logStatus) !== 'PENDING') || leg.bracesRelease || leg.airborne || leg.landed ||
+               leg.onBlocks || ['FLOWN', 'COMPLETE', 'COMPLETED'].includes(status) || data.flightLog != null) &&
               norm(data.flightLog?.flightLegId) !== norm(leg.flightLegId)) missing.add('flight-log baselines');
           const from = norm(leg.from);
           const to = norm(leg.to);
@@ -29300,15 +29412,20 @@ async function readOfflineMissionPackage_() {
             const factorGroups = [
               ['DA_FT', 'DA', ['TO_MULTIPLIER', 'LDG_MULTIPLIER']],
               ['WIND_KTS', 'WIND', ['TAKEOFF_HEAD', 'TAKEOFF_TAIL', 'LANDING_HEAD', 'LANDING_TAIL']],
-              ['HUMIDITY', 'HUMIDITY', ['HUMIDITY_FACTOR']],
               ['FLAP_SETTING', 'FLAP_SETTING', ['FLAP_FACTOR']],
               ['SLOPE', 'SLOPE', ['TAKEOFF_UP', 'TAKEOFF_DOWN', 'LANDING_UP', 'LANDING_DOWN']]
             ];
             const hasFactors = factorGroups.every(([key, alias, columns]) =>
               columns.every(column => factors.some(r => r && number(r[key] ?? r[alias]) && positive(r[column]))));
+            const humidityCategories = ['LESS THAN 80%', 'MORE THAN 80%'];
+            const categoricalHumidity = factors.some(r => humidityCategories.includes(norm(r?.HUMIDITY)));
+            const hasHumidity = categoricalHumidity ? humidityCategories.every(label =>
+              factors.some(r => norm(r?.HUMIDITY) === label && positive(r?.HUMIDITY_FACTOR))) :
+              factors.some(r => number(r?.HUMIDITY) && positive(r?.HUMIDITY_FACTOR));
             const hasSurfaceFactors = runways.every(runway => {
               const surface = norm(runway?.surface);
-              const translated = norm(runwaySetup?.surfaceTranslator?.[surface]) || surface;
+              const options = factors.filter(r => r?.SURFACE).map(r => ({ value: String(r.SURFACE), textContent: String(r.SURFACE) }));
+              const translated = norm(_perfResolveSurfaceValue_(surface, runwaySetup?.surfaceTranslator, options)) || surface;
               return !!translated && ['TAKEOFF_DRY', 'TAKEOFF_WET', 'LANDING_DRY', 'LANDING_WET'].every(column =>
                 factors.some(r => {
                   const key = norm(r?.SURFACE);
@@ -29317,9 +29434,8 @@ async function readOfflineMissionPackage_() {
             });
             if (!list(performance?.baseRows).some(r => r && norm(r.AIRCRAFT_TYPE) === type &&
                 positive(r.WEIGHT_KG ?? r.WEIGHT) && positive(r.TO_ROLL_M ?? r.TO_ROLL) && positive(r.LDG_ROLL_M ?? r.LDG_ROLL)) ||
-                !factors.some(r => r && norm(r.AIRCRAFT_TYPE ?? r.TYPE_FOR_PERFORMANCE) === type &&
-                  number(r.FLAP_SETTING) && positive(r.TO_MULTIPLIER) && positive(r.LDG_MULTIPLIER)) ||
-                !hasFactors || !hasSurfaceFactors) {
+                !factors.some(r => r && number(r.FLAP_SETTING) && positive(r.TO_MULTIPLIER) && positive(r.LDG_MULTIPLIER)) ||
+                !hasFactors || !hasHumidity || !hasSurfaceFactors) {
               missing.add('performance calculation references');
             }
           }
@@ -29351,10 +29467,10 @@ async function readOfflineMissionPackage_() {
         complete: 'Downloaded package validated'
       };
       const label = labels[result.state];
-      report.textContent = [label, result.pack && 'Read-only; not authorized for flight progression.',
+      report.textContent = [label, result.pack && 'Pilot authorization, mission approval and aircraft checks apply. Live synchronization remains disabled.',
         result.missing?.length && 'Missing or invalid: ' + result.missing.join(', '),
         result.reason, ...(result.errors || [])].filter(Boolean).join(' — ');
-      if (_isMissionReadyForLock_()) return; // Do not replace active legacy-cache indicators.
+      if (!_offlinePackageSnapshot?.pack && _isMissionReadyForLock_()) return;
       const set = (id, value) => {
         const el = document.getElementById(id);
         if (el) el.textContent = value;
@@ -29365,7 +29481,7 @@ async function readOfflineMissionPackage_() {
       set('rlabel-cg', result.legCount ? `${result.envelopeCount}/${result.legCount} package legs with valid CG envelopes`
         : 'No package legs with CG coverage');
       set('rlabel-unknown', result.missing.length ? 'Missing or invalid: ' + result.missing.join(', ')
-        : 'Reference checks passed; package is read-only');
+        : 'Reference checks passed; pilot and aircraft checks apply');
       _setReadinessDot_('rdot-missions', result.missionCount && result.missionCount === result.pack.missions.length ? 'ok' : 'bad');
       _setReadinessDot_('rdot-cg', result.legCount && result.envelopeCount === result.legCount ? 'ok' : 'bad');
       _setReadinessDot_('rdot-unknown', result.state === 'complete' ? 'ok' : 'warn');
@@ -29374,6 +29490,25 @@ async function readOfflineMissionPackage_() {
     function renderMissionList() {
       const render = function(missions) {
         const container = document.getElementById('mission-list-container');
+        if (!isServerAvailable() && _offlinePackageSnapshot?.state === 'complete' && Array.isArray(missions)) {
+          missions = missions.map(function(summary) {
+            const entry = _packageMissionEntry_(summary.id);
+            if (!entry) return summary;
+            const detail = cacheGet(missionCacheKey(summary.id)) || entry.detail;
+            const legs = (detail.legs || []).map(function(leg) {
+              const log = _pendingFlightLog_(leg.flightLegId);
+              return Object.assign({}, leg, {
+                airborne: log.airborne || leg.airborne,
+                landed: log.landed || leg.landed,
+                onBlocks: log.onBlocks || leg.onBlocks
+              });
+            });
+            const progress = _reconcileScheduledMissionStatusFromLegs_(Object.assign({}, detail, { legs }));
+            return progress ? Object.assign({}, summary, {
+              status: progress.status, legCount: progress.legCount, legsFlown: progress.legsFlown
+            }) : summary;
+          });
+        }
         if (!missions || missions.length === 0) {
           container.innerHTML = "<p class='center'>No missions scheduled.</p>";
           updateOfflineCacheStatus();
@@ -29416,9 +29551,9 @@ async function readOfflineMissionPackage_() {
           const statusText = isFlown
             ? 'FLOWN'
             : (hasPartialProgress
-              ? `${legsFlown}/${legCount} LEGS`
+              ? `IN-FLIGHT (${legsFlown}/${legCount} LEGS)`
               : (isPartialByText
-                ? String(m.status || '')
+                ? 'IN-FLIGHT'
                 : (isApproved ? 'APPROVED' : (isOfflineDraft ? 'OFFLINE FLIGHT' : (isInFlight ? 'IN-FLIGHT' : 'PENDING')))));
           const statusClass = isFlown
             ? 'text-flown'
@@ -29635,7 +29770,7 @@ async function readOfflineMissionPackage_() {
             acft = findAircraft(cached.aircraft);
           }
           const packageAircraft = !acft;
-          check.packageBacked = !!pack || packageAircraft;
+          check.packageBacked = !!pack || packageAircraft || (!isServerAvailable() && !!_packageMissionEntry_(missionId));
           if (packageAircraft) {
             pack = pack || await readVerifiedOfflineMissionPackage_();
             if (!isCurrent()) return;
@@ -29643,7 +29778,7 @@ async function readOfflineMissionPackage_() {
           }
           if (!acft) throw new Error('Aircraft ' + missionKey + ' is not in the downloaded package or cache.');
           const snapshotNote = pack
-            ? `<p class="orange-text"><b>READ-ONLY TEST</b> &mdash; ${packageAircraft ? 'Downloaded aircraft snapshot.' : 'Downloaded mission snapshot.'} ${pack.completeness && pack.completeness.ready === true ? 'Not enabled for flight progression.' : 'Package incomplete &mdash; not flight-ready.'}</p>`
+            ? `<p class="orange-text"><b>DOWNLOADED SNAPSHOT</b> &mdash; ${packageAircraft ? 'Downloaded aircraft snapshot.' : 'Downloaded mission snapshot.'} ${_offlinePackageSnapshot?.state === 'complete' ? 'Offline pilot and aircraft checks apply.' : 'Package incomplete &mdash; not flight-ready.'}</p>`
             : '';
 
         const techStatus = String(acft.techStatus || '').trim().toUpperCase();
@@ -29724,8 +29859,7 @@ async function readOfflineMissionPackage_() {
             </div>
           </div>
         `;
-          // Downloaded snapshots are for display only, even if marked complete.
-          check.allowed = isServiceable && !pack;
+          check.allowed = isServiceable;
           _updateMissionReadyLockUI_();
           if (check.allowed && (window.__PWA_FLIGHT_SYNC_READY__ || window.__PWA_FLIGHT_SYNC_READ_READY__)) _captureFlightSyncBaselines_(mission);
           if (onChecked) onChecked();
@@ -30283,7 +30417,9 @@ async function readOfflineMissionPackage_() {
       }
 
       fetchMissionDetails(missionId, (mission, pack) => {
-          if (!mission || pack || currentTab !== 2 || missionId !== activeMission || _missionProgressBlock_()) return;
+          if (!mission || currentTab !== 2 || missionId !== activeMission || _missionProgressBlock_()) return;
+          if (_tab1AircraftCheck?.packageBacked &&
+              !_writeFlightLocal_(missionCacheKey(missionId), { savedAt: Date.now(), value: mission }, 'downloaded active mission')) return;
           // --- DEBUGGING LINE START ---
           console.log("Mission Data Received from Server:", mission);
           // --- DEBUGGING LINE END ---
@@ -30315,19 +30451,19 @@ async function readOfflineMissionPackage_() {
       if (!mission || !Array.isArray(mission.legs) || !mission.legs.length) return null;
       const legs = mission.legs;
       const legCount = legs.length;
-      const legsFlown = legs.filter(function(l) { return _isLegComplete_(l); }).length;
+      const legsFlown = legs.filter(function(l) { return _isLegComplete_(l) || l.landed || l.onBlocks || l.brakesApplied; }).length;
       const hasInFlightLeg = legs.some(function(l) {
         if (_isLegComplete_(l)) return false;
         const s = String(l && l.logStatus || '').toUpperCase();
-        return s === 'DEPARTED' || s === 'IN-FLIGHT' || s === 'IN FLIGHT';
+        return !!l.airborne || s === 'IN-FLIGHT' || s === 'IN FLIGHT';
       });
       const allComplete = legCount > 0 && legsFlown >= legCount;
       const hasPartialProgress = legsFlown > 0 && legsFlown < legCount;
 
       let status = String(mission.status || '').toUpperCase();
       if (allComplete) status = 'COMPLETE';
-  else if (hasPartialProgress) status = 'PARTIAL';
-  else if (hasInFlightLeg) status = 'IN-FLIGHT';
+      else if (hasPartialProgress) status = 'IN-FLIGHT';
+      else if (hasInFlightLeg) status = 'IN-FLIGHT';
       else if (!status) status = 'APPROVED';
 
       return {
