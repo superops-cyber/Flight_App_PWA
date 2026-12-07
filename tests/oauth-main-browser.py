@@ -42,12 +42,8 @@ with sync_playwright() as pw:
     page.wait_for_function("window.__PWA_FLIGHT_SYNC_READ_READY__ === true")
     assert page.evaluate("window.__PWA_FLIGHT_SYNC_READY__") is False
     assert page.evaluate("typeof window.google.script?.run") == "undefined"
-    page.locator("#flight-oauth-baseline").click()
-    page.wait_for_function("localStorage.getItem('mba_flight_sync_baseline_v1:ADS26-011-1') !== null")
+    assert page.locator("#flight-oauth-baseline").count() == 0
     assert page.evaluate("localStorage.getItem('mba_outbox_v1')") == before
-    page.locator("#flight-oauth-leg").fill("OTHER-LEG")
-    page.locator("#flight-oauth-baseline").click()
-    page.wait_for_function("document.querySelector('#flight-oauth-baseline-status').textContent.includes('not stored')")
     assert page.evaluate("localStorage.getItem('mba_flight_sync_baseline_v1:OTHER-LEG')") is None
     page.evaluate("_registerOfflineShell_()")
     page.wait_for_function("navigator.serviceWorker.controller !== null", timeout=20000)
@@ -56,5 +52,5 @@ with sync_playwright() as pw:
     page.wait_for_function("typeof window._storeFlightSyncBaseline_ === 'function'")
     assert page.evaluate("localStorage.getItem('mba_outbox_v1')") == before
     assert page.evaluate("window.__PWA_FLIGHT_SYNC_READY__") is False
-    print("PASS: OAuth main UI, read-only handshake, per-leg baseline guard, preserved queue and offline shell")
+    print("PASS: OAuth main UI, read-only handshake, no manual baseline requirement, preserved queue and offline shell")
     browser.close()

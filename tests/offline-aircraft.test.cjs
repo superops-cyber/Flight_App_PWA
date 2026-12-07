@@ -69,6 +69,7 @@ function harness({ saved, mission, aircraft, liveAircraft, beforeRead, ready = t
       querySelectorAll: () => []
     },
     missionCacheKey: id => 'mission:' + id, isServerAvailable: () => false,
+    getOutboxItems: () => JSON.parse(storage.mba_outbox_v1).value,
     _buildLessonContextFromMission_: () => null, renderLessonLinkBar_: () => {},
     renderTab1MissionCommunication_: () => {},
     localStorage: {

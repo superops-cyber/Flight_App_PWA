@@ -78,6 +78,9 @@
     if (pack?.kind !== 'flightapp.offline-package' || pack.schemaVersion !== 1) {
       throw new Error('Unsupported offline package format.');
     }
+    if (pack.syncActorKey && pack.syncActorKey !== transfer.actorKey) {
+      throw new Error('Package synchronization identity does not match the authenticated transfer. The previous package was preserved.');
+    }
     const result = inspect(pack);
     if (!result?.pack) throw new Error('Downloaded package could not be inspected.');
     const record = { package: pack, json, bytes: transfer.bytes, digest: transfer.digest,

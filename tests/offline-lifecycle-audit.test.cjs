@@ -491,6 +491,95 @@ if (process.argv[2] === '--fixture-child') {
     return { dir, s, offline, connected };
   }
 
+  test('absent logs create atomically, replay updates, and lost create acknowledgment retries without duplicates', async t => {
+    const dir = fixture(t), s = server(dir, true), offline = client(dir);
+    const ready = s.send('pwaOfflineSyncAPI', ['flightSyncReady', []]);
+    for (const id of [A, B]) offline.baseline(s.send('pwaOfflineSyncAPI', ['getFlightSyncBaseline', [id]]));
+    offline.queue('saveMissionToLog', first);
+    offline.queue('saveMissionToLog', { ...first, startTach: 410.7 });
+    offline.queue('saveWBToLog', A, { weightKg: 1220 });
+    offline.queue('saveMissionToLog', second);
+    const connection = () => client(dir, { online: true, sync: true,
+      transport: (action, args) => s.send('pwaOfflineSyncAPI', [action, args]) });
+    assert.ok(offline.pending().every(item => item.actorKey === ready.actorKey && item.revision));
+    s.failNextBatch('after');
+    await connection().context.processOutboxQueue();
+    assert.equal(s.log.read().length, 2);
+    assert.equal(offline.pending().length, 4);
+    await connection().context.processOutboxQueue();
+    assert.deepEqual(offline.pending(), []);
+    assert.equal(s.log.read().length, 3);
+    assert.equal(s.send('getFlightLogData', [A]).startTach, 410.7);
+    assert.equal(JSON.parse(s.send('getFlightLogData', [A]).actualLoadJSON).wb.weightKg, 1220);
+    assert.equal(s.send('getFlightLogData', [B]).startTach, second.startTach);
+    assert.equal(s.store.read().review.length, 5);
+  });
+
+  test('a row created after an absent baseline conflicts without overwriting it', async t => {
+    const dir = fixture(t), s = server(dir, true), offline = client(dir);
+    offline.baseline(s.send('pwaOfflineSyncAPI', ['getFlightSyncBaseline', [A]]));
+    offline.queue('saveMissionToLog', first);
+    s.send('saveMissionToLog', [{ ...first, startTach: 500 }]);
+    const connected = client(dir, { online: true, sync: true,
+      transport: (action, args) => s.send('pwaOfflineSyncAPI', [action, args]) });
+    await connected.context.processOutboxQueue();
+    assert.equal(connected.pending()[0].status, 'conflict');
+    assert.equal(s.send('getFlightLogData', [A]).startTach, 500);
+    assert.equal(s.log.read().length, 2);
+  });
+
+  test('package revisions bind new work and advance only after an acknowledgement', async t => {
+    const dir = fixture(t), s = server(dir, true), offline = client(dir);
+    const baseline = s.send('pwaOfflineSyncAPI', ['getFlightSyncBaseline', [A]]);
+    offline.baseline({ flightLegId: A, revision: 'unrelated-old-revision', actorKey: 'old-actor' });
+    const configure = c => {
+      c.context._offlinePackageSnapshot = { state: 'complete', pack: { syncActorKey: baseline.actorKey } };
+      c.context._packageLegData_ = id => id === A ? { syncRevision: baseline.revision } : null;
+      return c;
+    };
+    configure(offline).queue('saveMissionToLog', first);
+    assert.equal(offline.pending()[0].revision, baseline.revision);
+    const connected = configure(client(dir, { online: true, sync: true,
+      transport: (action, args) => s.send('pwaOfflineSyncAPI', [action, args]) }));
+    await connected.context.processOutboxQueue();
+    assert.equal(connected.pending().length, 0);
+    const acknowledged = connected.context.getCacheEnvelope(connected.context._flightSyncBaselineKey_(A));
+    assert.equal(acknowledged.packageRevision, baseline.revision);
+    assert.notEqual(acknowledged.revision, baseline.revision);
+    configure(client(dir)).queue('saveMissionToLog', { ...first, startTach: 411 });
+    assert.equal(offline.pending()[0].revision, acknowledged.revision);
+    await connected.context.processOutboxQueue();
+    assert.equal(s.send('getFlightLogData', [A]).startTach, 411);
+  });
+
+  test('missing package metadata leaves local flight work unbound rather than reusing a stale baseline', t => {
+    const c = client(fixture(t));
+    c.baseline({ flightLegId: A, revision: 'stale-revision', actorKey: 'stale-actor' });
+    c.context._offlinePackageSnapshot = { state: 'complete', pack: { syncActorKey: 'current-actor' } };
+    c.context._packageLegData_ = () => ({});
+    c.queue('saveMissionToLog', first);
+    assert.equal(c.pending().length, 1);
+    assert.equal(c.pending()[0].revision, '');
+    assert.equal(c.pending()[0].actorKey, '');
+  });
+
+  test('failed creation batch leaves no log or receipt and can be retried', async t => {
+    const dir = fixture(t), s = server(dir, true), offline = client(dir);
+    offline.baseline(s.send('pwaOfflineSyncAPI', ['getFlightSyncBaseline', [A]]));
+    offline.queue('saveMissionToLog', first);
+    const before = s.store.read();
+    const connected = client(dir, { online: true, sync: true,
+      transport: (action, args) => s.send('pwaOfflineSyncAPI', [action, args]) });
+    s.failNextBatch('before');
+    await connected.context.processOutboxQueue();
+    assert.deepEqual(s.store.read(), before);
+    assert.equal(connected.pending().length, 1);
+    await connected.context.processOutboxQueue();
+    assert.equal(connected.pending().length, 0);
+    assert.equal(s.send('getFlightLogData', [A]).startTach, first.startTach);
+    assert.equal(s.store.read().review.length, 2);
+  });
+
   test('three successive edits replay in order and reconnecting twice leaves no duplicate rows', async t => {
     const { offline, s, connected } = syncFixture(t);
     for (const tach of [410.2, 410.4, 410.6]) offline.queue('saveMissionToLog', { ...first, startTach: tach });

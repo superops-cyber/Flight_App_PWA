@@ -78,19 +78,12 @@ with tempfile.TemporaryDirectory(prefix="flightapp-package-") as profile, sync_p
     page.goto(URL, wait_until="domcontentloaded")
     page.wait_for_function("typeof window._storeFlightSyncBaseline_ === 'function'")
     status = page.locator("#offline-package-download-status")
-    baseline_status = page.locator("#flight-oauth-baseline-status")
     page.locator("#btn-refresh-offline-cache").click()
     status.get_by_text("Authorize with Google", exact=False).wait_for()
     assert actions == []
-    page.locator("#flight-oauth-baseline").click()
-    baseline_status.get_by_text("Baseline failed", exact=False).wait_for()
     page.locator("#flight-oauth-authorize").click()
     page.locator("#flight-oauth-authorize").click()
     page.wait_for_function("window.__PWA_FLIGHT_SYNC_READ_READY__ === true")
-    page.locator("#flight-oauth-leg").fill("BAD-LEG")
-    page.locator("#flight-oauth-baseline").click()
-    baseline_status.get_by_text("Fixture unassigned leg", exact=False).wait_for()
-    assert page.locator("#flight-oauth-baseline").is_enabled()
     page.locator("#flight-oauth-check").click()
     page.wait_for_function("window.__PWA_FLIGHT_SYNC_READ_READY__ === true")
     page.evaluate("""localStorage.setItem('mba_outbox_v1','{"value":[{"id":"keep-operation","method":"saveMissionToLog","args":[{"flightLegId":"OTHER"}]}]}');
@@ -141,4 +134,4 @@ with tempfile.TemporaryDirectory(prefix="flightapp-package-") as profile, sync_p
     assert page.evaluate(preserved) == before
     assert page.evaluate("window.__PWA_FLIGHT_SYNC_READY__") is False
     context.close()
-    print("PASS: package success, integrity/auth/transport/save failures, previous-package and draft preservation, visible baseline errors, offline process restart")
+    print("PASS: package success, integrity/auth/transport/save failures, previous-package and draft preservation, offline process restart")

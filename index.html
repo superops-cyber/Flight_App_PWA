@@ -659,9 +659,6 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
       This build blocks live replay; offline drafts remain available without authorization.</p>
       <button id="flight-oauth-authorize" type="button">Authorize with Google</button>
       <button id="flight-oauth-check" type="button" disabled>Check backend readiness</button>
-      <label>Existing test flightLegId <input id="flight-oauth-leg" value="ADS26-011-1" maxlength="100"></label>
-      <button id="flight-oauth-baseline" type="button">Read and save authorized baseline</button>
-      <p id="flight-oauth-baseline-status" role="status" aria-live="polite" style="white-space:pre-wrap;">No baseline request sent.</p>
       <label>Offline package window
         <select id="flight-package-days" class="browser-default"><option value="7">7 days</option><option value="14">14 days</option></select>
       </label>
@@ -2620,10 +2617,6 @@ window.tab2LoadAircraftThenAdvance = function() {
   const missionId = (window.currentBriefingMission && window.currentBriefingMission.id) || '';
   if (!missionId) {
     if (window.M) M.toast({ html: 'No mission loaded in briefing', classes: 'orange' });
-    return;
-  }
-  if (_tab1AircraftCheck?.packageBacked && !_packageLegData_(window.activeLegFlightId)?.flightLog) {
-    if (window.M) M.toast({ html: 'This future leg has no activated flight-log record. Activate it online and download again before loading the aircraft offline.', classes: 'orange', displayLength: 6000 });
     return;
   }
   // Safeguard: require at least some fuel in tanks before advancing
@@ -26013,6 +26006,7 @@ function _rbcHandlePhotoFile(file) {
     async function _captureFlightSyncBaselines_(mission) {
       if (!(window.__PWA_FLIGHT_SYNC_READY__ || window.__PWA_FLIGHT_SYNC_READ_READY__) || !mission?.legs) return;
       for (const { flightLegId } of mission.legs) {
+        if (_packageMissionEntry_(mission.id)?.legs?.[flightLegId]) continue;
         if (!flightLegId || getCacheEnvelope(_flightSyncBaselineKey_(flightLegId)) ||
             getOutboxItems().some(item => _flightSyncLegId_(item) === flightLegId)) continue;
         try {
@@ -26151,6 +26145,16 @@ function _rbcHandlePhotoFile(file) {
       }
       const legId = _flightSyncLegId_(action);
       const previous = items.find(item => FLIGHT_SYNC_METHODS.has(item.method) && _flightSyncLegId_(item) === legId);
+      const baseline = legId ? getCacheEnvelope(_flightSyncBaselineKey_(legId)) : null;
+      const pack = _offlinePackageSnapshot?.state === 'complete' ? _offlinePackageSnapshot.pack : null;
+      const leg = legId && pack ? _packageLegData_(legId) : null;
+      const packageBaseline = leg?.syncRevision && pack.syncActorKey
+        ? { revision: leg.syncRevision, actorKey: pack.syncActorKey, packageRevision: leg.syncRevision } : null;
+      const currentBaseline = leg
+        ? (packageBaseline && baseline?.packageRevision === packageBaseline.revision && baseline.actorKey === packageBaseline.actorKey
+          ? baseline : packageBaseline)
+        : baseline;
+      const binding = previous || currentBaseline;
       items.push({
         id: 'outbox_' + crypto.randomUUID(),
         method: String(action.method || '').trim(),
@@ -26161,8 +26165,9 @@ function _rbcHandlePhotoFile(file) {
         attempts: 0,
         lastError: '',
         flightLegId: legId,
-        actorKey: legId ? getCacheEnvelope(_flightSyncBaselineKey_(legId))?.actorKey || '' : '',
-        revision: legId ? (previous ? previous.revision || '' : getCacheEnvelope(_flightSyncBaselineKey_(legId))?.revision || '') : ''
+        actorKey: binding?.actorKey || '',
+        revision: binding?.revision || '',
+        packageRevision: binding?.packageRevision || ''
       });
       if (!setOutboxItems(items)) return false;
       updateOutboxButtonState();
@@ -26228,7 +26233,8 @@ function _rbcHandlePhotoFile(file) {
           if (result?.status === 'persisted' && result.operationId === item.id &&
               result.flightLegId === flightLegId && typeof result.revision === 'string' && result.revision) {
             if (!_writeFlightLocal_(_flightSyncBaselineKey_(flightLegId),
-              { flightLegId, revision: result.revision, actorKey: item.actorKey || '' }, 'flight synchronization baseline')) break;
+              { flightLegId, revision: result.revision, actorKey: item.actorKey || '',
+                packageRevision: item.packageRevision || '' }, 'flight synchronization baseline')) break;
             const remaining = latest.filter(entry => entry.id !== item.id).map(entry => (
               _flightSyncLegId_(entry) === flightLegId && entry.revision && entry.revision === item.revision
                 ? { ...entry, revision: result.revision } : entry
@@ -27090,6 +27096,32 @@ function _rbcHandlePhotoFile(file) {
       return refreshOfflineCacheNow();
     }
 
+    function _inspectPackageRefresh_(pack) {
+      const result = _inspectOfflinePackage_(pack);
+      let items;
+      try {
+        const raw = localStorage.getItem(OFFLINE_CACHE_KEYS.OUTBOX);
+        items = raw === null ? [] : JSON.parse(raw)?.value;
+        if (!Array.isArray(items)) throw new Error('Pending flight queue has an invalid format.');
+      } catch (error) {
+        throw new Error('Cannot refresh the package while the pending flight queue is unreadable. Existing data was preserved.');
+      }
+      const previous = _offlinePackageSnapshot?.pack;
+      const pendingLegs = new Set(items.map(_flightSyncLegId_).filter(Boolean));
+      for (const id of pendingLegs) {
+        const oldEntry = previous?.missions?.find(entry => entry.legs?.[id]);
+        if (!oldEntry) continue;
+        const newEntry = pack.missions?.find(entry => entry.legs?.[id]);
+        if (result.state !== 'complete' || !newEntry || newEntry.legs[id].authorizedFor !== pack.exportedFor ||
+            !pack.exportedFor || pack.exportedFor !== previous.exportedFor ||
+            (previous.syncActorKey && pack.syncActorKey !== previous.syncActorKey)) {
+          throw new Error('The refreshed package cannot safely replace the package for pending leg ' + id +
+            '. Existing package and flight changes were preserved.');
+        }
+      }
+      return result;
+    }
+
     async function _refreshOAuthMissionPackage_() {
       const button = document.getElementById('btn-refresh-offline-cache');
       const status = document.getElementById('offline-package-download-status');
@@ -27109,7 +27141,8 @@ function _rbcHandlePhotoFile(file) {
           if (!transfer?.actorKey || transfer.actorKey !== window.__PWA_OAUTH_ACTOR_KEY__()) {
             throw new Error('Download identity did not match the authenticated connection. Authorize again.');
           }
-          const saved = await window.saveVerifiedFlightPackage(transfer, _inspectOfflinePackage_, show);
+          await _loadOfflinePackageReadiness_();
+          const saved = await window.saveVerifiedFlightPackage(transfer, _inspectPackageRefresh_, show);
           integrityDiagnostics = saved.integrityDiagnostics;
           downloaded = true;
         } else {
@@ -28740,7 +28773,7 @@ function _rbcHandlePhotoFile(file) {
     }
 
     function _queuedLegActions_(legId) {
-      return getOutboxItems().filter(item => item.args?.[0]?.flightLegId === legId);
+      return getOutboxItems().filter(item => _flightSyncLegId_(item) === legId);
     }
 
     function _pendingFlightLog_(legId) {
@@ -28748,14 +28781,37 @@ function _rbcHandlePhotoFile(file) {
       for (const item of _queuedLegActions_(legId)) {
         const row = item.args[0];
         switch (item.method) {
-          case 'saveMissionToLog':
-            Object.assign(log, { startTach: row.startTach, fuelStart: row.fuelTotal, actualLoadJSON: row.actualLoadJSON });
+          case 'saveMissionToLog': {
+            const previousLoad = log.actualLoadJSON;
+            Object.assign(log, row, { fuelStart: row.fuelTotal });
+            if (previousLoad && row.actualLoadJSON) {
+              try {
+                log.actualLoadJSON = JSON.stringify({ ...JSON.parse(previousLoad), ...JSON.parse(row.actualLoadJSON) });
+              } catch (error) {
+                console.warn('Saved flight load could not be merged:', error);
+                _flightRecoveryMessage_('Saved flight load is invalid. Review the flight data before continuing.');
+              }
+            }
             break;
-          case 'releaseBrakes': if (row.brakesRelease) log.brakesRelease = row.brakesRelease; break;
-          case 'recordAirborne': log.airborne = row.airborne; break;
-          case 'recordLanded': log.landed = row.landed; break;
+          }
+          case 'saveWBToLog':
+            log.wb = item.args[1];
+            try {
+              const load = JSON.parse(log.actualLoadJSON || '{}');
+              load.wb = item.args[1];
+              log.actualLoadJSON = JSON.stringify(load);
+            } catch (error) {
+              console.warn('Saved W&B could not be merged into flight load:', error);
+              _flightRecoveryMessage_('Saved flight load is invalid. Review the flight data before continuing.');
+            }
+            break;
+          case 'saveTakeoffRollToLog': log.actualToRoll = item.args[1]; break;
+          case 'releaseBrakes': log.brakesRelease = item.queuedAt; break;
+          case 'recordAirborne': log.airborne = row.airborne || item.queuedAt; break;
+          case 'recordLanded': log.landed = row.landed || item.queuedAt; break;
           case 'clearAutoLoggedLanded': log.landed = ''; break;
-          case 'recordArrivalOnBlocks': if (row.onBlocks) log.onBlocks = row.onBlocks; break;
+          case 'recordArrivalOnBlocks': log.onBlocks = item.queuedAt; break;
+          case 'recordDebriefLog': Object.assign(log, row); break;
         }
       }
       return log;
@@ -29084,10 +29140,6 @@ function _rbcHandlePhotoFile(file) {
         if (window.M) M.toast({ html: progressBlock, classes: 'orange', displayLength: 3200 });
         return false;
       }
-      if (tabNum > 2 && _tab1AircraftCheck?.packageBacked && !_packageLegData_(window.activeLegFlightId)?.flightLog) {
-        if (window.M) M.toast({ html: 'This leg requires online activation and a new package download before offline flight saves.', classes: 'orange', displayLength: 5000 });
-        return false;
-      }
       if (currentTab <= 5 && tabNum > 5 && _recoveredReleaseNeedsReview &&
           _recoveredReleaseNeedsReview === window.activeLegFlightId) {
         if (window.M) M.toast({ html: 'Reopen Weight & Balance and recalculate takeoff performance before proceeding.', classes: 'orange' });
@@ -29294,7 +29346,20 @@ async function readOfflineMissionPackage_() {
         _offlinePackageSnapshot = result;
         _offlinePackageRead = null;
         if (result.state === 'complete' && !isServerAvailable()) {
-          appData = { ...appData, ...structuredClone(result.pack.references.startup) };
+          const startup = structuredClone(result.pack.references.startup);
+          for (const item of getOutboxItems()) {
+            if (item.method !== 'recordDebriefLog') continue;
+            const legId = _flightSyncLegId_(item);
+            const entry = result.pack.missions.find(mission => mission.legs?.[legId]);
+            const aircraft = startup.aircraft?.find(a => _offfltNormalizeReg_(a.reg) === _offfltNormalizeReg_(entry?.detail?.acft));
+            const tach = Number(item.args?.[0]?.endTach);
+            if (aircraft && Number.isFinite(tach) && tach > 0) {
+              aircraft.currentTach = tach;
+              const nextDue = parseFloat(aircraft.nextDue);
+              if (Number.isFinite(nextDue)) aircraft.hoursToInsp = Number((nextDue - tach).toFixed(1));
+            }
+          }
+          appData = { ...appData, ...startup };
           window.appData = appData;
         }
         _recomputeOverallReadiness_();
