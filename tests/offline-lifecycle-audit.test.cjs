@@ -217,7 +217,7 @@ function server(dir, enableSync = false) {
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(backend, 'AppUtils.js'), 'utf8'), context);
   for (const [file, names] of [
-    ['Backend_Dispatch.js', ['saveMissionToLog', '_saveMissionToLog_']],
+    ['Backend_Dispatch.js', ['saveMissionToLog', '_saveMissionToLog_', '_missionCreationIdFromRows_']],
     ['Backend_Flight.js', ['getFlightLogData', '_getFlightLogDataFromSpreadsheet_', 'recordDebriefLog', '_recordDebriefLog_',
       '_recordArrivalOnBlocks_', 'getFlightRouteData', '_getFlightRouteDataFromSpreadsheet_', 'normalizeWaypointList_', 'routeWaypointsFromRouteString_']],
     ['Backend_Pilot.js', ['submitBriefingToLog', 'saveWBToLog', '_saveWBToLog_', 'initializeWB', '_initializeWBFromSpreadsheet_']],
@@ -490,6 +490,36 @@ if (process.argv[2] === '--fixture-child') {
     const connected = (transport = s.transport) => client(dir, { online: true, sync: true, transport });
     return { dir, s, offline, connected };
   }
+
+  test('replay rejects previous mission creations, including duplicate acknowledgements after immediate ID reuse', t => {
+    const dir = fixture(t), s = server(dir, true), offline = client(dir);
+    const original = crypto.randomUUID(), replacement = crypto.randomUUID();
+    const setCreation = id => {
+      const state = s.store.read();
+      state.dispatch.slice(1).forEach(row => { row[9] = JSON.stringify({ missionCreationId: id }); });
+      s.store.write(state);
+    };
+    setCreation(original);
+    offline.baseline(s.transport('getFlightSyncBaseline', [A]));
+    offline.queue('saveMissionToLog', first);
+    const operation = offline.pending()[0];
+    assert.equal(operation.missionCreationId, original);
+    assert.equal(s.transport('applyFlightSyncOperation', [operation]).status, 'persisted');
+    assert.equal(s.transport('applyFlightSyncOperation', [operation]).duplicate, true);
+    setCreation(replacement);
+    const before = JSON.stringify(s.store.read());
+    const rejected = s.transport('applyFlightSyncOperation', [operation]);
+    assert.equal(rejected.status, 'conflict');
+    assert.match(rejected.error, /different mission creation/);
+    const freshBaseline = s.transport('getFlightSyncBaseline', [A]);
+    const staleWithFreshRevision = { ...operation, id: crypto.randomUUID(), revision: freshBaseline.revision };
+    assert.equal(s.transport('applyFlightSyncOperation', [staleWithFreshRevision]).status, 'conflict');
+    assert.equal(s.transport('applyFlightSyncOperation', [{ ...staleWithFreshRevision, missionCreationId: '' }]).status, 'conflict');
+    assert.equal(JSON.stringify(s.store.read()), before);
+    // An ordinary source edit retains the UUID; revision conflicts still protect changed assignments.
+    const valid = { ...staleWithFreshRevision, missionCreationId: replacement };
+    assert.equal(s.transport('applyFlightSyncOperation', [valid]).status, 'persisted');
+  });
 
   test('absent logs create atomically, replay updates, and lost create acknowledgment retries without duplicates', async t => {
     const dir = fixture(t), s = server(dir, true), offline = client(dir);

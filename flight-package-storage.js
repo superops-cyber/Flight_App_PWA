@@ -69,6 +69,57 @@
     return { pack, json, diagnostics };
   };
 
+  window.readFlightPackageRecoveries = async function () {
+    const db = await window.openFlightPackageDatabase();
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction('packages', 'readonly');
+        const records = [];
+        const request = tx.objectStore('packages').openCursor();
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) return;
+          if (String(cursor.key).startsWith('recovery:')) records.push({ key: cursor.key, value: cursor.value });
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve(records);
+        tx.onabort = tx.onerror = () => reject(tx.error || new Error('Could not read preserved flight recovery data.'));
+      });
+    } finally { db.close(); }
+  };
+
+  // The journal and recovery records commit with the package. LocalStorage cleanup
+  // is repeatable after an interrupted refresh and never precedes durable recovery.
+  window.completeFlightPackageReconciliation = async function () {
+    const db = await window.openFlightPackageDatabase();
+    try {
+      const plan = await new Promise((resolve, reject) => {
+        const tx = db.transaction('packages', 'readonly');
+        const request = tx.objectStore('packages').get('pending-reconciliation');
+        tx.oncomplete = () => resolve(request.result);
+        tx.onabort = tx.onerror = () => reject(tx.error || new Error('Could not read mission refresh journal.'));
+      });
+      if (!plan) return null;
+      for (const change of plan.changes) {
+        const current = localStorage.getItem(change.key);
+        if (current === change.after) continue;
+        if (current !== change.before) {
+          throw new Error('Mission refresh recovery found a concurrent local edit in ' + change.key +
+            '. Saved recovery data is preserved; close other Flight App windows before retrying.');
+        }
+        if (change.after === null) localStorage.removeItem(change.key);
+        else localStorage.setItem(change.key, change.after);
+      }
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('packages', 'readwrite');
+        tx.objectStore('packages').delete('pending-reconciliation');
+        tx.oncomplete = resolve;
+        tx.onabort = tx.onerror = () => reject(tx.error || new Error('Could not finish mission refresh recovery.'));
+      });
+      return plan.summary;
+    } finally { db.close(); }
+  };
+
   // Same record contract and database as the original OAuth transfer page.
   window.saveVerifiedFlightPackage = async function (transfer, inspect, progress = () => {}) {
     progress('Verifying downloaded package...');
@@ -81,7 +132,7 @@
     if (pack.syncActorKey && pack.syncActorKey !== transfer.actorKey) {
       throw new Error('Package synchronization identity does not match the authenticated transfer. The previous package was preserved.');
     }
-    const result = inspect(pack);
+    const result = await inspect(pack);
     if (!result?.pack) throw new Error('Downloaded package could not be inspected.');
     const record = { package: pack, json, bytes: transfer.bytes, digest: transfer.digest,
       savedAt: new Date().toISOString() };
@@ -90,11 +141,33 @@
     try {
       await new Promise((resolve, reject) => {
         const tx = db.transaction('packages', 'readwrite');
+        let failure;
         tx.oncomplete = resolve;
-        tx.onabort = tx.onerror = () => reject(tx.error || new Error('Offline package save failed. The previous package was preserved.'));
-        tx.objectStore('packages').put(record, 'latest');
+        tx.onabort = tx.onerror = () => reject(failure || tx.error || new Error('Offline package save failed. The previous package was preserved.'));
+        const store = tx.objectStore('packages');
+        const pending = store.get('pending-reconciliation');
+        pending.onsuccess = () => {
+          if (pending.result) {
+            failure = new Error('An interrupted mission refresh needs recovery. Restart Flight App before downloading again. Existing data is preserved.');
+            tx.abort();
+            return;
+          }
+          store.put(record, 'latest');
+          if (result.refreshPlan) {
+            for (const recovery of result.refreshPlan.recoveries) store.put(recovery.value, recovery.key);
+            for (const key of result.refreshPlan.deleteRecoveries) store.delete(key);
+            store.put({ changes: result.refreshPlan.changes, summary: result.refreshPlan.summary }, 'pending-reconciliation');
+          }
+        };
       });
     } finally { db.close(); }
+    if (result.refreshPlan) {
+      try { await window.completeFlightPackageReconciliation(); }
+      catch (error) {
+        throw Object.assign(new Error('Verified package and recovery records were saved, but local cleanup is unfinished: ' +
+          error.message + ' Restart the app to retry recovery before using the package.'), { packageSaved: true });
+      }
+    }
     return { ...result, integrityDiagnostics: diagnostics };
   };
 })();

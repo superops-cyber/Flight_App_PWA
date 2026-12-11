@@ -86,7 +86,12 @@ function harness({ saved, mission, aircraft, liveAircraft, beforeRead, ready = t
           transaction(store, mode) {
             assert.equal(store, 'packages');
             assert.equal(mode, 'readonly');
-            return { objectStore: () => ({ get(key) {
+            const tx = { objectStore: () => ({ get(key) {
+              if (key === 'pending-reconciliation') {
+                const request = {};
+                queueMicrotask(() => tx.oncomplete());
+                return request;
+              }
               assert.equal(key, 'latest');
               reads.push(key);
               const req = {};
@@ -96,6 +101,7 @@ function harness({ saved, mission, aircraft, liveAircraft, beforeRead, ready = t
               });
               return req;
             } }) };
+            return tx;
           },
           close() {}
         } };

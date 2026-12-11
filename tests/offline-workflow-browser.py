@@ -91,11 +91,38 @@ with tempfile.TemporaryDirectory(prefix="flightapp-workflow-") as profile, sync_
     page.locator("#row-ADS26-011").wait_for()
     page.locator("#row-ADS26-011").click()
     page.wait_for_function("!document.querySelector('#btnNext').disabled")
+    assert "Ready to enter Briefing" in page.locator("#readiness-overall-label").text_content()
+    assert "Synchronization writes are disabled" in page.locator("#offline-package-report").text_content()
+    page.evaluate("_tab1AircraftCheck.allowed = false; _updateMissionReadyLockUI_()")
+    assert page.locator("#btnNext").is_disabled()
+    assert "Briefing blocked:" in page.locator("#readiness-overall-label").text_content()
+    page.evaluate("_tab1AircraftCheck.allowed = true; _updateMissionReadyLockUI_()")
+    assert page.locator("#btnNext").is_enabled()
     assert "APPROVED" in page.locator("#row-ADS26-011").text_content()
     page.locator("#btnNext").click()
     page.locator("#brief_startTach").wait_for()
     assert page.evaluate("currentTab") == 2
     assert page.evaluate("window.activeLegFlightId") == "ADS26-011-1"
+    page.set_viewport_size({"width": 768, "height": 1024})
+    layout = page.evaluate("""() => {
+      const wrapper = document.querySelector('#briefing-content .fuel-airframe-wrap').getBoundingClientRect();
+      const grid = document.querySelector('#briefing-content .brief-entry-grid').getBoundingClientRect();
+      return {wrapper:wrapper.width, grid:grid.width,
+        totals:document.querySelectorAll('#brief-fuel-tally').length,
+        warnings:document.querySelectorAll('#brief-fuel-warning').length,
+        tanks:[...document.querySelectorAll('.brief-tank-btn')].map(el=>el.getBoundingClientRect().width)};
+    }""")
+    assert layout["wrapper"] >= layout["grid"] * .60 and min(layout["tanks"]) >= 60, layout
+    assert layout["totals"] == layout["warnings"] == 1, layout
+    page.evaluate("""() => {
+      const inputs = document.querySelectorAll('.brief-tank-input');
+      inputs[0].value = '20'; inputs[1].value = '30'; calculateBriefFuelTally();
+      _tabPersistFieldState_(2);
+      inputs[0].value = '1'; inputs[1].value = '1'; calculateBriefFuelTally();
+      _tabRestoreFieldState_(2);
+    }""")
+    assert page.locator("#brief-fuel-tally").inner_text() == "50L"
+    assert page.evaluate("window.briefFuelSnapshot.total") == 50
     # Explicit form inputs, using the existing LOAD AIRCRAFT action and fuel gate.
     page.evaluate("""() => {
       document.querySelectorAll('.brief-tank-input').forEach(el=>{el.value='40';el.dispatchEvent(new Event('input',{bubbles:true}));});
@@ -210,16 +237,19 @@ with tempfile.TemporaryDirectory(prefix="flightapp-workflow-") as profile, sync_
         unsafe_transfer = {"json": unsafe_json.decode(), "bytes": len(unsafe_json),
                            "digest": hashlib.sha256(unsafe_json).hexdigest(),
                            "actorKey": unsafe.get("syncActorKey", fixture["actorKey"])}
-        failure = page.evaluate("""async value=>{try {await saveVerifiedFlightPackage(value,_inspectPackageRefresh_);return '';}
-          catch(error){return error.message;}}""", unsafe_transfer)
-        assert "Existing package and flight changes were preserved" in failure, (problem, failure)
-        assert page.evaluate("async () => (await readOfflineMissionPackage_()).digest") == transfer["digest"]
-        assert page.evaluate("localStorage.getItem('mba_outbox_v1')") == before_queue
+        page.evaluate("""async value=>{await saveVerifiedFlightPackage(value,_inspectPackageRefresh_);
+          await _loadOfflinePackageReadiness_(true);}""", unsafe_transfer)
+        archived = page.evaluate("readFlightPackageRecoveries().then(records=>records.map(record=>record.value))")
+        assert any(record.get("operations") == json.loads(before_queue)["value"] for record in archived), problem
+        assert page.evaluate("getOutboxItems().length") == 0
+        page.evaluate("""async value=>{await saveVerifiedFlightPackage(value,_inspectPackageRefresh_);
+          await _loadOfflinePackageReadiness_(true);}""", transfer)
+        assert page.evaluate("JSON.stringify(getOutboxItems())") == json.dumps(json.loads(before_queue)["value"], separators=(",", ":"), ensure_ascii=False)
+        before_queue = page.evaluate("localStorage.getItem('mba_outbox_v1')")
     page.evaluate("localStorage.setItem('mba_outbox_v1', '{corrupt')")
-    failure = page.evaluate("""async value=>{try {await saveVerifiedFlightPackage(value,_inspectPackageRefresh_);return '';}
-      catch(error){return error.message;}}""", transfer)
-    assert "pending flight queue is unreadable" in failure
-    assert page.evaluate("localStorage.getItem('mba_outbox_v1')") == "{corrupt"
+    page.evaluate("async value=>saveVerifiedFlightPackage(value,_inspectPackageRefresh_)", transfer)
+    assert page.evaluate("readFlightPackageRecoveries().then(records=>records.some(record=>record.value.rawQueue==='{corrupt'))")
+    assert page.evaluate("getOutboxItems().length") == 0
     assert page.evaluate("async () => (await readOfflineMissionPackage_()).digest") == transfer["digest"]
     page.evaluate("value => localStorage.setItem('mba_outbox_v1', value)", before_queue)
     assert page.evaluate("window.__PWA_FLIGHT_SYNC_READY__") is False

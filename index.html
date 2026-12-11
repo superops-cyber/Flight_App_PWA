@@ -1223,7 +1223,8 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
 #briefing-content .brief-total-box b { color: #fff; font-size: 1.23rem; text-align: center; display: block; }
 #briefing-content .leg-inputs .fieldbox input[readonly] { pointer-events: none; }
 
-#briefing-content .fuel-airframe-wrap { margin-top: 0; background: transparent; border: none; padding: 0; }
+#briefing-content .fuel-airframe-wrap { grid-column: span 5; margin-top: 0; background: transparent; border: none; padding: 0; }
+#briefing-content .brief-entry-grid > .brief-startup-row { grid-column: 1 / -1; }
 #briefing-content .fuel-airframe-title { display: none; }
 #briefing-content .fuel-wing-row {
   display: grid;
@@ -2020,8 +2021,8 @@ window.briefOpenTankKeypad_ = function(btnEl, label) {
     decimal: false,
     onApply: function(v) {
       hiddenInput.value = v;
-      btnEl.textContent = String(v || '');
       calculateBriefFuelTally();
+      btnEl.textContent = String(hiddenInput.value || '');
     }
   });
 };
@@ -2398,12 +2399,7 @@ window.setupBriefing = function(mission) {
             <button type="button" class="brief-startup-btn" data-tank-key="AMBOS" onclick="briefSetStartupTank_('AMBOS', this)">AMBOS</button>
           </div>` : ''}
           <input type="hidden" id="brief_startup_tank" value="">
-          <div id="brief-fuel-total-box" class="brief-total-box">
-            <label>Total</label>
-            <b id="brief-fuel-tally" data-launch="${launchFuel}">0L</b>
-          </div>
         </div>
-        <div id="brief-fuel-warning" class="brief-warning-inline">⚠ Fuel below planned</div>
         <div class="brief-note">Tap each box to enter values. Double-tap LM or RM to choose startup tank. If available, AMBOS can be selected from the startup row. Use LOAD AIRCRAFT to continue to W&amp;B.</div>
       </div>
     </div>
@@ -25985,6 +25981,12 @@ function _rbcHandlePhotoFile(file) {
         : String(first?.flightLegId || '');
     }
 
+    // Mirrors the backend missionIdFromFlightLeg_: ADS26-011-1 -> ADS26-011.
+    function _missionIdFromLegId_(legId) {
+      const parts = String(legId || '').split('-');
+      return parts.length >= 2 ? parts[0] + '-' + parts[1] : '';
+    }
+
     function _flightSyncBaselineKey_(legId) {
       return 'mba_flight_sync_baseline_v1:' + legId;
     }
@@ -26149,7 +26151,8 @@ function _rbcHandlePhotoFile(file) {
       const pack = _offlinePackageSnapshot?.state === 'complete' ? _offlinePackageSnapshot.pack : null;
       const leg = legId && pack ? _packageLegData_(legId) : null;
       const packageBaseline = leg?.syncRevision && pack.syncActorKey
-        ? { revision: leg.syncRevision, actorKey: pack.syncActorKey, packageRevision: leg.syncRevision } : null;
+        ? { revision: leg.syncRevision, actorKey: pack.syncActorKey, packageRevision: leg.syncRevision,
+          missionCreationId: leg.missionCreationId || '' } : null;
       const currentBaseline = leg
         ? (packageBaseline && baseline?.packageRevision === packageBaseline.revision && baseline.actorKey === packageBaseline.actorKey
           ? baseline : packageBaseline)
@@ -26165,6 +26168,7 @@ function _rbcHandlePhotoFile(file) {
         attempts: 0,
         lastError: '',
         flightLegId: legId,
+        missionCreationId: binding?.missionCreationId || '',
         actorKey: binding?.actorKey || '',
         revision: binding?.revision || '',
         packageRevision: binding?.packageRevision || ''
@@ -26234,6 +26238,7 @@ function _rbcHandlePhotoFile(file) {
               result.flightLegId === flightLegId && typeof result.revision === 'string' && result.revision) {
             if (!_writeFlightLocal_(_flightSyncBaselineKey_(flightLegId),
               { flightLegId, revision: result.revision, actorKey: item.actorKey || '',
+                missionCreationId: item.missionCreationId || '',
                 packageRevision: item.packageRevision || '' }, 'flight synchronization baseline')) break;
             const remaining = latest.filter(entry => entry.id !== item.id).map(entry => (
               _flightSyncLegId_(entry) === flightLegId && entry.revision && entry.revision === item.revision
@@ -26506,6 +26511,12 @@ function _rbcHandlePhotoFile(file) {
       });
 
       const progressBlock = _missionProgressBlock_();
+      const readinessLabel = document.getElementById('readiness-overall-label');
+      if (readinessLabel && ready) {
+        readinessLabel.textContent = !activeMission ? 'Package ready — select a mission'
+          : progressBlock ? 'Briefing blocked: ' + progressBlock : 'Ready to enter Briefing';
+        readinessLabel.style.color = activeMission && progressBlock ? '#b71c1c' : '#2e7d32';
+      }
       for (let i = 2; i <= 8; i++) {
         const step = document.getElementById('step' + i);
         if (!step) continue;
@@ -26568,7 +26579,7 @@ function _rbcHandlePhotoFile(file) {
       const s = window._readinessState;
       const icon = document.getElementById('readiness-overall-icon');
       const label = document.getElementById('readiness-overall-label');
-      const allOk = s.missions === 'ok' && s.cg === 'ok' && s.unknown === 'ok';
+      const allOk = _isMissionReadyForLock_();
       const anySyncing = s.missions === 'sync' || s.cg === 'sync' || s.unknown === 'sync';
       if (anySyncing) {
         if (icon) {
@@ -26585,7 +26596,10 @@ function _rbcHandlePhotoFile(file) {
           icon.style.background = '#2e7d32';
           icon.style.borderColor = '#1b5e20';
         }
-        if (label) { label.textContent = 'Bush Pilot Ready'; label.style.color = '#2e7d32'; }
+        if (label) {
+          label.textContent = 'Package ready; mission approval and aircraft checks still apply';
+          label.style.color = '#2e7d32';
+        }
       } else {
         if (icon) {
           icon.textContent = 'Not Ready';
@@ -27096,30 +27110,167 @@ function _rbcHandlePhotoFile(file) {
       return refreshOfflineCacheNow();
     }
 
-    function _inspectPackageRefresh_(pack) {
-      const result = _inspectOfflinePackage_(pack);
-      let items;
-      try {
-        const raw = localStorage.getItem(OFFLINE_CACHE_KEYS.OUTBOX);
-        items = raw === null ? [] : JSON.parse(raw)?.value;
-        if (!Array.isArray(items)) throw new Error('Pending flight queue has an invalid format.');
-      } catch (error) {
-        throw new Error('Cannot refresh the package while the pending flight queue is unreadable. Existing data was preserved.');
+    function _packageDispatchInventory_(pack) {
+      return pack?.dispatchInventoryAuthoritative !== false &&
+        Array.isArray(pack?.dispatchMissionIds) && pack.dispatchMissionIds.every(id => typeof id === 'string')
+        ? new Set(pack.dispatchMissionIds.map(id => id.trim())) : null;
+    }
+
+    function _missionLocalKey_(key) {
+      const prefixes = ['mba_cache_mission_', 'mission_', TAB_FIELD_STATE_PREFIX + ':',
+        'mba_flight_sync_baseline_v1:', 'mba_cache_tab2_fuel_leg_', 'mba_cache_tab2_leg_inputs_',
+        'mba_cache_tab2_zero_oil_prompt_', 'mba_cache_wb_', 'mba_autolog_ldglog_', 'mba_lesson_eval_'];
+      for (const prefix of prefixes) {
+        if (key.startsWith(prefix)) return key.slice(prefix.length).match(/^([A-Za-z0-9]+-\d+)/)?.[1] || '';
       }
+      return '';
+    }
+
+    async function _inspectPackageRefresh_(pack) {
+      const result = _inspectOfflinePackage_(pack);
       const previous = _offlinePackageSnapshot?.pack;
-      const pendingLegs = new Set(items.map(_flightSyncLegId_).filter(Boolean));
-      for (const id of pendingLegs) {
-        const oldEntry = previous?.missions?.find(entry => entry.legs?.[id]);
-        if (!oldEntry) continue;
-        const newEntry = pack.missions?.find(entry => entry.legs?.[id]);
-        if (result.state !== 'complete' || !newEntry || newEntry.legs[id].authorizedFor !== pack.exportedFor ||
-            !pack.exportedFor || pack.exportedFor !== previous.exportedFor ||
-            (previous.syncActorKey && pack.syncActorKey !== previous.syncActorKey)) {
-          throw new Error('The refreshed package cannot safely replace the package for pending leg ' + id +
-            '. Existing package and flight changes were preserved.');
+      const inventory = _packageDispatchInventory_(pack);
+      const summary = { removedMissions: [], removedOperations: 0, preservedFlightRecords: [],
+        preservedOperationalRecords: [], retainedMissions: [], restoredMissions: [],
+        clearedSelections: [], unreadableQueue: false };
+      const plan = { summary, changes: [], recoveries: [], deleteRecoveries: [] };
+      const state = {};
+      for (const key of Object.keys(localStorage)) state[key] = localStorage.getItem(key);
+      const desired = { ...state };
+      let items = [];
+      const rawQueue = state[OFFLINE_CACHE_KEYS.OUTBOX] ?? null;
+      try {
+        items = rawQueue === null ? [] : JSON.parse(rawQueue)?.value;
+        if (!Array.isArray(items)) throw new Error('Invalid pending queue');
+      } catch (error) {
+        // Retain the exact unreadable bytes separately rather than letting an old
+        // queue prevent the pilot from receiving assignments indefinitely.
+        summary.unreadableQueue = true;
+        plan.recoveries.push({ key: 'recovery:unreadable:' + crypto.randomUUID(),
+          value: { rawQueue, savedAt: new Date().toISOString(), error: error.message } });
+        items = [];
+        desired[OFFLINE_CACHE_KEYS.OUTBOX] = JSON.stringify({ savedAt: Date.now(), value: [] });
+      }
+      const itemMission = item => _missionIdFromLegId_(_flightSyncLegId_(item)) || String(item.args?.[0]?.missionId || '');
+      const creation = entry => String(entry?.missionCreationId || '');
+      const samePilot = old => !!old && old.exportedFor === pack.exportedFor &&
+        (!old.syncActorKey || old.syncActorKey === pack.syncActorKey);
+      const preflight = new Set(['saveMissionToLog', 'saveWBToLog', 'submitRunwayApprovalRequest', 'sendDispatchEmail']);
+      const flightMethods = new Set(['releaseBrakes', 'recordAirborne', 'recordLanded', 'recordTouchAndGo',
+        'clearAutoLoggedLanded', 'recordArrivalOnBlocks', 'recordDebriefLog', 'saveTakeoffRollToLog']);
+      const independentOnly = record => {
+        const localState = Object.fromEntries(Object.entries(record.localState || {}).filter(([key]) => key.startsWith('mba_lesson_eval_')));
+        const operations = record.operations.filter(item => !preflight.has(item.method) && !flightMethods.has(item.method));
+        if (!Object.keys(localState).length && !operations.length && !record.operationalRecords?.actualFuelLogs?.length) return null;
+        return { ...record, entry: undefined, references: undefined, localState, operations, independent: true };
+      };
+      const flown = log => !!log && !!(log.brakesRelease || log.airborne || log.landed || log.onBlocks ||
+        log.endTach || [log.numLandings, log.numLdgs, log.numTouchAndGos, log.actualToRoll].some(value => Number(value) > 0) ||
+        log.landingLog?.length || ['COMPLETE', 'COMPLETED', 'FLOWN'].includes(String(log.logStatus || '').toUpperCase()));
+      const canUse = (id, identity) => {
+        const entry = pack.missions.find(e => e.summary?.id === id);
+        return result.state === 'complete' && entry && creation(entry) === identity &&
+          Object.values(entry.legs || {}).every(leg => leg.authorizedFor === pack.exportedFor);
+      };
+      const wasScheduled = (id, old) => !!(old?.dispatchMissionIds?.includes(id) ||
+        old?.missions?.some(entry => entry.summary?.id === id) || (old?.missionId === id && old.wasScheduled));
+      const confirmedGone = (id, identity, oldPilot) => samePilot(oldPilot) && wasScheduled(id, oldPilot) && inventory &&
+        (!inventory.has(id) || (Object.hasOwn(pack.dispatchMissionIdentities || {}, id) &&
+          String(pack.dispatchMissionIdentities[id]) !== identity));
+      const recoveries = await window.readFlightPackageRecoveries();
+      const known = new Set((previous?.missions || []).map(e => e.summary?.id).filter(Boolean));
+      items.forEach(item => { if (itemMission(item)) known.add(itemMission(item)); });
+      Object.keys(state).forEach(key => { const id = _missionLocalKey_(key); if (id) known.add(id); });
+      let saved;
+      try { saved = JSON.parse(state[ACTIVE_FLIGHT_KEY] || 'null'); }
+      catch (error) { throw new Error('Active flight recovery is unreadable: ' + error.message); }
+      if (saved?.missionId) known.add(saved.missionId);
+      for (const id of known) {
+        const entry = previous?.missions?.find(e => e.summary?.id === id);
+        const operations = items.filter(item => itemMission(item) === id);
+        const identity = entry ? creation(entry) : String(operations[0]?.missionCreationId || '');
+        if (samePilot(previous) && wasScheduled(id, previous) && canUse(id, identity)) continue; // sourceRevision is deliberately irrelevant
+        const localState = Object.fromEntries(Object.entries(state).filter(([key]) =>
+          _missionLocalKey_(key) === id || (key === ACTIVE_FLIGHT_KEY && saved?.missionId === id)));
+        const cached = cacheGet(missionCacheKey(id));
+        const recoveryKey = 'recovery:' + JSON.stringify([previous?.exportedFor || '', previous?.syncActorKey || '', id, identity]);
+        const existing = recoveries.find(recovery => recovery.key === recoveryKey)?.value;
+        const actualFlight = summary.unreadableQueue || existing?.actualFlight || operations.some(item => flightMethods.has(item.method)) ||
+          (cached?.legs || []).some(flown) || Object.values(entry?.legs || {}).some(leg => flown(leg.flightLog)) ||
+          Object.keys(localState).some(key => key.startsWith('mba_autolog_ldglog_'));
+        const recovery = { missionId: id, missionCreationId: identity, exportedFor: previous?.exportedFor,
+          wasScheduled: wasScheduled(id, previous) || !!existing?.wasScheduled,
+          syncActorKey: previous?.syncActorKey, entry: existing?.entry || entry,
+          references: existing?.references || previous?.references,
+          localState: { ...existing?.localState, ...localState },
+          operations: [...(existing?.operations || []).filter(old => !operations.some(item => item.id === old.id)), ...operations],
+          operationalRecords: { actualFuelLogs: cached?.actualFuelLogs?.length ? cached.actualFuelLogs
+            : existing?.operationalRecords?.actualFuelLogs || entry?.detail?.actualFuelLogs || [] },
+          actualFlight, savedAt: new Date().toISOString() };
+        const cancelled = confirmedGone(id, identity, previous);
+        if (cancelled && !actualFlight) {
+          summary.removedMissions.push(id);
+          summary.removedOperations += operations.filter(item => preflight.has(item.method)).length;
+          const independent = independentOnly(recovery);
+          if (independent) {
+            plan.recoveries.push({ key: recoveryKey, value: independent });
+            summary.preservedOperationalRecords.push(id);
+          }
+        } else if (operations.length || Object.keys(localState).length || actualFlight) {
+          plan.recoveries.push({ key: recoveryKey, value: recovery });
+          (actualFlight && cancelled ? summary.preservedFlightRecords : summary.retainedMissions).push(id);
+        }
+        items = items.filter(item => itemMission(item) !== id);
+        for (const key of Object.keys(localState)) delete desired[key];
+        summary.clearedSelections.push(id);
+      }
+      for (const recovery of recoveries) {
+        if (plan.recoveries.some(planned => planned.key === recovery.key)) continue;
+        const old = recovery.value;
+        if (!old.missionId) continue; // unreadable queues remain available for explicit review
+        if (confirmedGone(old.missionId, old.missionCreationId, old) && !old.actualFlight) {
+          const independent = independentOnly(old);
+          if (independent) {
+            plan.recoveries.push({ key: recovery.key, value: independent });
+            summary.preservedOperationalRecords.push(old.missionId);
+          } else {
+            plan.deleteRecoveries.push(recovery.key);
+          }
+          summary.removedMissions.push(old.missionId);
+          summary.removedOperations += old.operations.filter(item => preflight.has(item.method)).length;
+        } else if (samePilot(old) && (old.wasScheduled || old.missionCreationId) && canUse(old.missionId, old.missionCreationId)) {
+          // Re-entering the window restores the original operations with their
+          // original IDs/revisions, never rebasing them to a newer server row.
+          for (const [key, value] of Object.entries(old.localState)) {
+            if (desired[key] === undefined) desired[key] = value;
+          }
+          items = old.operations.filter(item => !items.some(pending => pending.id === item.id)).concat(items);
+          plan.deleteRecoveries.push(recovery.key);
+          summary.restoredMissions.push(old.missionId);
         }
       }
-      return result;
+      if (JSON.stringify(items) !== JSON.stringify(rawQueue === null || summary.unreadableQueue ? [] : JSON.parse(rawQueue).value)) {
+        desired[OFFLINE_CACHE_KEYS.OUTBOX] = JSON.stringify({ savedAt: Date.now(), value: items });
+      }
+      for (const key of new Set([...Object.keys(state), ...Object.keys(desired)])) {
+        if ((state[key] ?? null) !== (desired[key] ?? null)) plan.changes.push({
+          key, before: state[key] ?? null, after: desired[key] ?? null
+        });
+      }
+      return { ...result, refreshPlan: plan };
+    }
+
+    function _reconcileAuthoritativeDispatch_(summary) {
+      if (summary?.clearedSelections.includes(String(activeMission || ''))) {
+        activeMission = null;
+        window.activeLegFlightId = '';
+        window.activeLegIndex = null;
+        window.currentBriefingMission = null;
+        _tab1AircraftCheck = null;
+        if (currentTab !== 1) switchTab(1);
+      }
+      updateOutboxButtonState();
+      return summary;
     }
 
     async function _refreshOAuthMissionPackage_() {
@@ -27130,6 +27281,7 @@ function _rbcHandlePhotoFile(file) {
       if (button) { button.disabled = true; button.textContent = 'LOADING...'; }
       let downloaded = false;
       let integrityDiagnostics;
+      let reconciliation = null;
       try {
         if (navigator.onLine) {
           if (!window.__PWA_FLIGHT_SYNC_READ_READY__) {
@@ -27144,6 +27296,8 @@ function _rbcHandlePhotoFile(file) {
           await _loadOfflinePackageReadiness_();
           const saved = await window.saveVerifiedFlightPackage(transfer, _inspectPackageRefresh_, show);
           integrityDiagnostics = saved.integrityDiagnostics;
+          // The verified download is now authoritative for scheduled missions.
+          reconciliation = _reconcileAuthoritativeDispatch_(saved.refreshPlan.summary);
           downloaded = true;
         } else {
           show('Offline: reading the verified package saved on this device...');
@@ -27161,10 +27315,21 @@ function _rbcHandlePhotoFile(file) {
           '\n' + [...new Set([...(result.errors || []), ...(result.missing || [])])].join('\n') +
           (integrityDiagnostics ? '\nExpected/received UTF-8 bytes: ' + integrityDiagnostics.expectedBytes + '/' +
             integrityDiagnostics.receivedBytes + '. Expected/received SHA-256: ' + integrityDiagnostics.expectedSha256 +
-            '/' + integrityDiagnostics.receivedSha256 + '.' : ''));
+            '/' + integrityDiagnostics.receivedSha256 + '.' : '') +
+          (reconciliation?.removedMissions.length ? '\nCancelled missions removed from this device: ' +
+            reconciliation.removedMissions.join(', ') + ' (' + reconciliation.removedOperations +
+            ' pending preflight operations discarded).' : '') +
+          (reconciliation?.preservedFlightRecords.length ? '\nNo longer scheduled, but local flight records were preserved for review: ' +
+            reconciliation.preservedFlightRecords.join(', ') + '.' : '') +
+          (reconciliation?.retainedMissions.length ? '\nExcluded from this download; pending work and recovery references retained separately on this device: ' +
+            reconciliation.retainedMissions.join(', ') + '. Restored automatically when the same mission returns in an authorized package.' : '') +
+          (reconciliation?.restoredMissions.length ? '\nSaved pending work restored: ' + reconciliation.restoredMissions.join(', ') + '.' : '') +
+          (reconciliation?.preservedOperationalRecords.length ? '\nIndependent operational records preserved separately; preliminary flight data deleted: ' +
+            reconciliation.preservedOperationalRecords.join(', ') + '.' : '') +
+          (reconciliation?.unreadableQueue ? '\nThe previous pending queue was unreadable. Its exact bytes were retained in IndexedDB recovery storage for review; no operations were replayed.' : ''));
       } catch (error) {
         console.warn('OAuth package refresh failed:', error);
-        show((downloaded ? 'Package saved, but dashboard refresh failed: ' : 'Refresh failed; any previous package is preserved: ') +
+        show((downloaded || error.packageSaved ? 'Package saved, but dashboard refresh failed: ' : 'Refresh failed; any previous package is preserved: ') +
           (error.kind ? error.kind + ': ' : '') + error.message +
           '\nIf the API action is unavailable, update the existing API deployment to the approved version. For TypeError/Load failed, check connectivity, OAuth access, and browser Console/Network.');
       } finally {
@@ -29340,7 +29505,10 @@ async function readOfflineMissionPackage_() {
     function _loadOfflinePackageReadiness_(refresh) {
       if (_offlinePackageRead) return _offlinePackageRead;
       if (_offlinePackageSnapshot && !refresh) return Promise.resolve(_offlinePackageSnapshot);
-      _offlinePackageRead = _verifyOfflineMissionPackage_().then(pack =>
+      _offlinePackageRead = window.completeFlightPackageReconciliation().then(summary => {
+        if (summary) _reconcileAuthoritativeDispatch_(summary);
+        return _verifyOfflineMissionPackage_();
+      }).then(pack =>
         pack ? _inspectOfflinePackage_(pack) : { state: 'absent' }
       ).catch(error => ({ state: 'invalid', reason: error.message || String(error) })).then(result => {
         _offlinePackageSnapshot = result;
@@ -29532,7 +29700,7 @@ async function readOfflineMissionPackage_() {
         complete: 'Downloaded package validated'
       };
       const label = labels[result.state];
-      report.textContent = [label, result.pack && 'Pilot authorization, mission approval and aircraft checks apply. Live synchronization remains disabled.',
+      report.textContent = [label, result.pack && 'Pilot authorization, mission approval and aircraft checks apply. Synchronization writes are disabled; pending changes remain on this device.',
         result.missing?.length && 'Missing or invalid: ' + result.missing.join(', '),
         result.reason, ...(result.errors || [])].filter(Boolean).join(' — ');
       if (!_offlinePackageSnapshot?.pack && _isMissionReadyForLock_()) return;
@@ -29540,7 +29708,6 @@ async function readOfflineMissionPackage_() {
         const el = document.getElementById(id);
         if (el) el.textContent = value;
       };
-      set('readiness-overall-label', label);
       if (!result.pack) return;
       set('rlabel-missions', `${result.missionCount}/${result.pack.missions.length} downloaded missions with leg details`);
       set('rlabel-cg', result.legCount ? `${result.envelopeCount}/${result.legCount} package legs with valid CG envelopes`
