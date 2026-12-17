@@ -21,6 +21,7 @@
   z-index: 1000;
   box-shadow: 0 2px 5px rgba(0,0,0,0.2);
 }
+_tabPersistFieldState_(6);
 .step {
   padding: 15px 20px;
   white-space: nowrap;
@@ -585,6 +586,8 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.15.3 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
     <div id="offline-readiness-widget" style="margin:0 10px 8px; padding:8px 10px; border-radius:10px; border:1px solid #dbe6f3; background:#f8fbff;">
@@ -654,7 +657,7 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
     <div id="outbox-status" role="status" style="margin: 0 10px 10px 10px; padding: 6px 10px; border-radius: 8px; font-size: 0.8rem; font-weight: 700; background:#f9f9f9; border:1px solid #ececec; color:#555;">Outbox: 0 pending, 0 failed</div>
     <p id="offline-package-download-status" role="status" aria-live="polite" style="margin:10px; white-space:pre-wrap;"></p>
     <section id="flight-oauth-panel" hidden style="margin:10px; padding:10px; border:1px solid #ccc;">
-      <strong>Development Google connection — read-only</strong>
+      <strong>Development Google connection</strong>
       <p>Uses the verified Flight App API deployment. Google requests the existing full project scopes, including write/service permissions.
       This build blocks live replay; offline drafts remain available without authorization.</p>
       <button id="flight-oauth-authorize" type="button">Authorize with Google</button>
@@ -8203,6 +8206,7 @@ window.tab3ClearForNextLeg = function() {
       if (!payload || !result) return;
       localStorage.setItem(perfResultCacheKey_(payload), JSON.stringify({
         cachedAt: new Date().toISOString(),
+        surfaceValidated: true,
         payload: payload,
         result: result
       }));
@@ -8216,11 +8220,21 @@ window.tab3ClearForNextLeg = function() {
       const raw = localStorage.getItem(perfResultCacheKey_(payload));
       if (!raw) return null;
       const parsed = JSON.parse(raw);
-      return parsed && parsed.result ? parsed.result : null;
+      return parsed && parsed.surfaceValidated === true && parsed.result ? parsed.result : null;
     } catch (e) {
       console.warn('Performance result cache read failed', e);
       return null;
     }
+  }
+
+  function _perfShowSurfaceError_(message) {
+    window.performanceTab4.lastPerformanceResult = null;
+    const empty = document.getElementById('perf-results-empty');
+    if (empty) { empty.style.display = ''; empty.textContent = message; }
+    const results = document.getElementById('perf-results');
+    if (results) results.style.display = 'none';
+    const trace = document.getElementById('perf-trace-panel');
+    if (trace) trace.style.display = 'none';
   }
 
   function applyPerformanceResult_(result) {
@@ -8451,7 +8465,7 @@ window.tab3ClearForNextLeg = function() {
 
   function _perfSurfaceMultiplier_(rows, surfaceText, valueNames, fallback) {
     const key = _perfCalcKeyNorm(surfaceText || '');
-    if (!key) return fallback || 1;
+    if (!key) return NaN;
     for (let i = 0; i < (rows || []).length; i++) {
       const rowSurface = _perfCalcKeyNorm(_perfCalcValue(rows[i], ['SURFACE'], ''));
       if (!rowSurface) continue;
@@ -8460,7 +8474,7 @@ window.tab3ClearForNextLeg = function() {
         if (!isNaN(v)) return v;
       }
     }
-    return fallback || 1;
+    return NaN;
   }
 
   function _perfDensityAltitudeFt_(elevationFt, qnhHpa, tempC) {
@@ -8560,6 +8574,9 @@ window.tab3ClearForNextLeg = function() {
       const isWet = surfaceCondition === 'WET';
       const surfaceTo = _perfSurfaceMultiplier_(perfRows, surface, [isWet ? 'TAKEOFF_WET' : 'TAKEOFF_DRY'], 1);
       const surfaceLdg = _perfSurfaceMultiplier_(perfRows, surface, [isWet ? 'LANDING_WET' : 'LANDING_DRY'], 1);
+      if (!isFinite(surfaceTo) || !isFinite(surfaceLdg)) {
+        return { success: false, error: 'Surface multiplier unavailable. Select a supported surface and condition.' };
+      }
       const slopeProfile = _perfNormalizeSlopeProfile_(slopeProfileRaw, runwayLengthM, slopePercent);
 
       let headTailComponent = 0;
@@ -9868,6 +9885,7 @@ window.tab3ClearForNextLeg = function() {
       const localResult = calculatePerformanceLocally_(payload, localCalcReference);
       if (!localResult || !localResult.success) {
         const failureText = String(localResult && localResult.error ? localResult.error : 'unknown');
+        if (failureText.indexOf('Surface multiplier unavailable') === 0) _perfShowSurfaceError_(failureText);
         const diagText = JSON.stringify(window.performanceTab4.lastCalcDiagnostics || {});
         console.error('[Tab4 calc failed] ' + failureText + ' | diagnostics=' + diagText);
         if (!silentMode && window.M) {
@@ -9892,6 +9910,7 @@ window.tab3ClearForNextLeg = function() {
     google.script.run
       .withSuccessHandler(function(result) {
         if (!result || !result.success) {
+          if (result && String(result.error || '').indexOf('Surface multiplier unavailable') === 0) _perfShowSurfaceError_(result.error);
           if (!silentMode && window.M) {
             M.toast({ html: (result && result.error) ? result.error : 'Performance calculation failed', classes: 'red' });
           }
@@ -12396,8 +12415,20 @@ window.tab3ClearForNextLeg = function() {
   function _enrouteGetSelectedFlapSetting_() {
     var flapEl = document.getElementById('perf-flaps') || document.getElementById('perf-flap-setting');
     var rawFlap = String(flapEl && flapEl.value || '').trim();
+    if (typeof currentTab !== 'undefined' && currentTab !== 4 &&
+        window.enroute6 && window.enroute6.flightLegId === window.activeLegFlightId &&
+        typeof _tabFieldStateKey_ === 'function') {
+      try {
+        var saved = JSON.parse(localStorage.getItem(_tabFieldStateKey_(4)) || 'null');
+        var field = saved && saved.state && (saved.state['perf-flaps'] || saved.state['perf-flap-setting']);
+        if (field && field.t === 'value') rawFlap = String(field.v == null ? '' : field.v).trim();
+      } catch (error) {
+        console.warn('Saved flap setting could not be restored:', error);
+        if (typeof _flightRecoveryMessage_ === 'function') _flightRecoveryMessage_('Saved flap setting could not be read. Verify performance before takeoff.');
+      }
+    }
     var flapValue = Number(rawFlap.replace(/[^0-9.-]/g, ''));
-    return (isFinite(flapValue) && flapValue > 0) ? flapValue : 10;
+    return (rawFlap && isFinite(flapValue) && flapValue >= 0) ? flapValue : 10;
   }
 
   function _enrouteFindMissionAircraft_() {
@@ -12438,7 +12469,8 @@ window.tab3ClearForNextLeg = function() {
     var acftObj = _enrouteFindMissionAircraft_();
     var rollHasStarted = !!(r && (r.active || r.startTs || r.vrHit));
     var flapNow = rollHasStarted ? Number(r.flapSetting || 0) : _enrouteGetSelectedFlapSetting_();
-    var vrGoal = _enrouteResolveVrFromAircraft_(acftObj, flapNow);
+    var vrGoal = rollHasStarted && Number(r.vrKts) > 0
+      ? Number(r.vrKts) : _enrouteResolveVrFromAircraft_(acftObj, flapNow);
     if (vrGoalEl) {
       vrGoalEl.textContent = (isFinite(vrGoal) && vrGoal > 0) ? (Math.round(vrGoal) + ' kts') : '-- kts';
       vrGoalEl.title = 'Flap=' + Math.round(Number(flapNow || 0)) + ' | Aircraft=' + String((acftObj && acftObj.reg) || 'N/A');
@@ -12508,7 +12540,7 @@ window.tab3ClearForNextLeg = function() {
         onQueued: function() {},
         onFailure: function(err) {
           console.warn('Queued saveTakeoffRollToLog failed', err);
-          sendViaGs();
+          if (window.M) M.toast({ html: 'Takeoff roll could not be saved for synchronization. Check device storage.', classes: 'red', displayLength: 10000 });
         }
       });
       return;
@@ -12520,6 +12552,7 @@ window.tab3ClearForNextLeg = function() {
     var current = window.enroute6 && window.enroute6.takeoffRoll;
     if (current && current.active) {
       current.active = false;
+      _tabPersistFieldState_(6);
       _enrouteUpdateRollUi_();
       if (window.M) M.toast({ html: 'Roll measurement stopped', classes: 'orange' });
       return;
@@ -12527,7 +12560,7 @@ window.tab3ClearForNextLeg = function() {
 
     var lat = Number(window.enroute6.lat);
     var lon = Number(window.enroute6.lon);
-    if (!isFinite(lat) || !isFinite(lon)) {
+    if (window.enroute6.lat == null || window.enroute6.lon == null || !isFinite(lat) || !isFinite(lon)) {
       if (window.M) M.toast({ html: 'Need GPS lock before starting roll tool', classes: 'orange' });
       return;
     }
@@ -12551,6 +12584,7 @@ window.tab3ClearForNextLeg = function() {
       al.landedFired = false;
       al.touchAndGoCount = 0;
       _autoLogUpdateChip();
+      _tabPersistFieldState_(6);
       var autoBtn = document.getElementById('autolog-toggle-btn');
       if (autoBtn) autoBtn.textContent = 'DISABLE';
       if (window.M) M.toast({ html: 'Auto-log armed with Start Roll', classes: 'blue darken-2', displayLength: 3500 });
@@ -12574,6 +12608,7 @@ window.tab3ClearForNextLeg = function() {
       saveSent: false
     };
     _enrouteActivateLeg1OnDeparture_('roll-start');
+    _tabPersistFieldState_(6);
     _enrouteUpdateRollUi_();
     if (window.M) M.toast({ html: 'Takeoff roll measurement started', classes: 'blue darken-2' });
   };
@@ -12934,6 +12969,7 @@ window.tab3ClearForNextLeg = function() {
     _enrouteSetStatus(`Live: ${sourceLabel} • updated ${_enrouteFmtBsbHhmm_(new Date())}`);
     _enrouteDiag(`OK ${sourceLabel} lat=${Number(lat).toFixed(5)} lon=${Number(lon).toFixed(5)} gs=${Math.round(window.enroute6.gsKts)}kt`);
     _enrouteMaybePushLivePosition_();
+    if (window.enroute6.flightLegId === window.activeLegFlightId) _tabPersistFieldState_(6);
   }
 
   // Throttled live position push to backend (max once per 15 s, only when online)
@@ -13096,7 +13132,7 @@ window.tab3ClearForNextLeg = function() {
           if (legStatus === 'COMPLETE') {
             al.state = 'LOCKED';
           } else if (legStatus === 'DEPARTED') {
-          al.state = 'AIRBORNE'; al.airborneConfirmed = true; al.brakesReleaseFired = true; al.airborneTs = now;
+          al.state = 'AIRBORNE'; al.airborneConfirmed = true; al.brakesReleaseFired = true; al.airborneTs = Date.now();
           } else {
             al.state = 'GROUND'; al.brakesReleaseFired = false; al.airborneConfirmed = false; al.landedFired = false; al.touchAndGoCount = 0;
           }
@@ -13588,6 +13624,7 @@ window.tab3ClearForNextLeg = function() {
         recalcWaypointsFromGs();
         if (window.M) M.toast({ html: '➡ Direct to ' + tgtFix, classes: 'purple darken-2', displayLength: 4000 });
         _enrouteDiag('DIRECT TO ' + tgtFix + ' (idx=' + tgtIdx + ')');
+        _tabPersistFieldState_(6);
       };
 
       function _enrouteRefreshDirectLayer() {
@@ -14298,9 +14335,8 @@ window.tab3ClearForNextLeg = function() {
       clearInterval(window.enroute6.pollTimer);
       window.enroute6.pollTimer = null;
     }
-    _stopGeoFallback();
     _startGeoFallback();
-    _enrouteSetStatus('GPS tracking started.');
+    if (window.enroute6.gpsWatchId != null) _enrouteSetStatus('GPS tracking started.');
     _enrouteDiag('GPS watch started');
   };
 
@@ -15311,6 +15347,12 @@ window.tab3ClearForNextLeg = function() {
   window._refreshRecoveredEnroute_ = function() {
     renderFuelStrip();
     recalcWaypointsFromGs();
+    _enrouteUpdateRollUi_();
+    _autoLogUpdateChip();
+    const btn = document.getElementById('autolog-toggle-btn');
+    if (btn) btn.textContent = window.enroute6.autoLog?.enabled ? 'DISABLE' : 'ENABLE';
+    _enrouteRefreshRouteLayer();
+    _enrouteRefreshDirectLayer();
   };
 
   window.tapFuelTank = async function(tankName) {
@@ -16152,6 +16194,7 @@ window.tab3ClearForNextLeg = function() {
     };
 
     const initializeEnroute = function(actualFuel, routeData) {
+      if (window.enroute6?.flightLegId === flightLegId && currentTab === 6) _tabPersistFieldState_(6);
       if (window.enroute6 && window.enroute6.mapObj && window.enroute6.breadcrumbLayer) {
         try { window.enroute6.mapObj.removeLayer(window.enroute6.breadcrumbLayer); } catch (e) {}
       }
@@ -16171,6 +16214,7 @@ window.tab3ClearForNextLeg = function() {
         ...window.enroute6,
         missionId: mission.id || '',
         flightLegId: flightLegId,
+        _recoveredDraft: false,
         waypoints: _buildInitialWaypoints(seededRoute),
         passedIndex: 0,  // origin is always already left on departure
         takeoffRoll: {
@@ -16289,6 +16333,13 @@ window.tab3ClearForNextLeg = function() {
       _updateDistanceSummary();
       _updateFuelSummary();
       _hydrateRenderedFlightTab_(6, flightLegId);
+      if (!window.enroute6._recoveredDraft && localLog.actualToRoll) {
+        const savedRoll = localLog.actualToRoll;
+        window.enroute6.takeoffRoll = Object.assign({}, window.enroute6.takeoffRoll, savedRoll, {
+          vrHit: true, vrHitAtTs: savedRoll.capturedAt, active: false, saveSent: true
+        });
+        _enrouteUpdateRollUi_();
+      }
       startGpsTracking();
     };
 
@@ -16340,7 +16391,7 @@ window.tab3ClearForNextLeg = function() {
                 console.warn('Failed to parse actualLoadJSON:', e);
               }
             }
-            if (actualFuel && window.enroute6 && String(window.enroute6.flightLegId || '') === flightLegId) {
+            if (actualFuel && window.enroute6 && !window.enroute6._recoveredDraft && String(window.enroute6.flightLegId || '') === flightLegId) {
               window.enroute6.fuel = _applyActiveMainPreference(actualFuel);
               _enrouteSetFuelHistoryStart_('Server fuel loaded');
               renderFuelStrip();
@@ -16364,7 +16415,7 @@ window.tab3ClearForNextLeg = function() {
           .withSuccessHandler(function(data) {
             if (data) {
               _enrouteDiag('Server route ok: from=' + String(data.from || '') + ' to=' + String(data.to || '') + ' wps=' + String(Array.isArray(data.waypoints) ? data.waypoints.length : 0));
-              if (window.enroute6 && String(window.enroute6.flightLegId || '') === flightLegId) {
+              if (window.enroute6 && !window.enroute6._recoveredDraft && String(window.enroute6.flightLegId || '') === flightLegId) {
                 const merged = {
                   from: String(data.from || '').trim().toUpperCase() || legFrom,
                   to: String(data.to || '').trim().toUpperCase() || legTo,
@@ -17136,7 +17187,7 @@ window.tab3ClearForNextLeg = function() {
 
   function _arr7Surface(rows, surfaceText, valueNames, fallback) {
     const key = _arr7Norm(surfaceText || '');
-    if (!key) return fallback || 1;
+    if (!key) return NaN;
     for (let i = 0; i < (rows || []).length; i++) {
       const rowSurface = _arr7Norm(_arr7Val(rows[i], ['SURFACE'], ''));
       if (!rowSurface) continue;
@@ -17145,7 +17196,33 @@ window.tab3ClearForNextLeg = function() {
         if (!isNaN(v)) return v;
       }
     }
-    return fallback || 1;
+    return NaN;
+  }
+
+  function _arr7CalculationSurface_(surface, rows, translator, surfaceOptions) {
+    const options = (rows || []).map(function(row) { return String(_arr7Val(row, ['SURFACE'], '')).trim(); })
+      .filter(Boolean);
+    if (!options.length) (surfaceOptions || []).forEach(function(value) { options.push(String(value)); });
+    const translations = Object.assign({}, translator || {});
+    const paved = options.find(function(value) { return /^(ASPHALT|PAVED)$/i.test(value.trim()); });
+    if (paved) ['ASFALTO', 'ASPHALTO', 'CONCRETO', 'ASFALTO CONCRETO', 'CIMENTO'].forEach(function(key) {
+      translations[key] = paved;
+    });
+    const selectOptions = options.map(function(value) { return { value: value, textContent: value }; });
+    return _perfResolveSurfaceValue_(surface, translations, selectOptions) || surface;
+  }
+
+  function _arr7ShowSurfaceError_(message) {
+    window.arrival7.lastResult = null;
+    const banner = document.getElementById('arr7-banner');
+    if (banner) { banner.className = 'arrival7-banner nogo'; banner.textContent = message; }
+    ['arr7-roll', 'arr7-planned', 'arr7-margin'].forEach(function(id) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = '—';
+    });
+    const trace = document.getElementById('arr7-trace-panel');
+    if (trace) trace.style.display = 'none';
+    window.drawArrivalRunwayDiagram(window.arrival7.selectedRunway, null);
   }
 
   function _arr7InterpBase(baseRows, weightKg) {
@@ -17259,6 +17336,9 @@ window.tab3ClearForNextLeg = function() {
       const isWet = surfaceCondition === 'WET';
       const surfaceTo = _arr7Surface(perfRows, surface, [isWet ? 'TAKEOFF_WET' : 'TAKEOFF_DRY'], 1);
       const surfaceLdg = _arr7Surface(perfRows, surface, [isWet ? 'LANDING_WET' : 'LANDING_DRY'], 1);
+      if (!isFinite(surfaceTo) || !isFinite(surfaceLdg)) {
+        return { success:false, error:'Surface multiplier unavailable. Select a supported surface and condition.' };
+      }
       const slopeProfile = _arr7NormalizeSlopeProfile(slopeProfileRaw, runwayLengthM, slopePercent);
 
       let headTailComponent = 0;
@@ -18425,9 +18505,12 @@ window.tab3ClearForNextLeg = function() {
       window.arrival7.calcReference = calcReference || { baseRows: [], perfRows: [] };
     }
 
+    payload.surface = _arr7CalculationSurface_(payload.surface, calcReference && calcReference.perfRows,
+      window.arrival7.surfaceTranslator, window.arrival7.surfaceOptions);
     if (calcReference && Array.isArray(calcReference.baseRows) && calcReference.baseRows.length && Array.isArray(calcReference.perfRows) && calcReference.perfRows.length) {
       const result = _arr7CalcLocally(payload, calcReference);
       if (!result || !result.success) {
+        if (result && String(result.error || '').indexOf('Surface multiplier unavailable') === 0) _arr7ShowSurfaceError_(result.error);
         if (showToast && window.M) M.toast({html: (result && result.error) ? result.error : 'Arrival calc failed', classes:'red'});
         return;
       }
@@ -18471,6 +18554,7 @@ window.tab3ClearForNextLeg = function() {
     google.script.run
       .withSuccessHandler(function(result){
         if (!result || !result.success) {
+          if (result && String(result.error || '').indexOf('Surface multiplier unavailable') === 0) _arr7ShowSurfaceError_(result.error);
           if (showToast && window.M) M.toast({html: (result && result.error) ? result.error : 'Arrival calc failed', classes:'red'});
           return;
         }
@@ -18777,7 +18861,7 @@ window.tab3ClearForNextLeg = function() {
     return fallback;
   }
 
-  window.setupArrivalTab = function(mission) {
+  window.setupArrivalTab = async function(mission) {
     if (!mission || !mission.legs || !mission.legs.length) return;
 
     const firstLeg = (function() {
@@ -18789,10 +18873,16 @@ window.tab3ClearForNextLeg = function() {
       var firstPending = legs.find(function(l) { return (l.logStatus || 'PENDING') !== 'COMPLETE'; });
       return firstPending || legs[legs.length - 1] || legs[0];
     })() || {};
+    if (!isServerAvailable() && String(window.wbData?.flightId || '') !== String(firstLeg.flightLegId || '')) {
+      await window.setupWB(firstLeg.flightLegId);
+      if (String(window.activeLegFlightId || '') !== String(firstLeg.flightLegId || '') || currentTab !== 7) return;
+    }
     const acftReg = String(mission.acft || '').trim().toUpperCase();
-    const acftObj = (window.appData && Array.isArray(window.appData.aircraft))
-      ? window.appData.aircraft.find(a => String(a.reg || '').trim().toUpperCase() === acftReg)
-      : null;
+    const liveAircraft = Array.isArray(window.appData?.aircraft) ? window.appData.aircraft : [];
+    const packageAircraft = _packageLegData_(firstLeg.flightLegId)
+      ? (_offlinePackageSnapshot.pack.references.startup.aircraft || []) : [];
+    const acftObj = liveAircraft.find(a => String(a.reg || '').trim().toUpperCase() === acftReg)
+      || packageAircraft.find(a => String(a.reg || '').trim().toUpperCase() === acftReg);
 
     const fallbackGross = Number(firstLeg.limit || firstLeg.payload || 0);
     const landingWeight = _arr7EstimateLandingWeight_(fallbackGross, firstLeg);
@@ -28891,7 +28981,9 @@ function _rbcHandlePhotoFile(file) {
         const registration = await navigator.serviceWorker.register('./service-worker.js');
         const showState = () => {
           const worker = registration.installing || registration.waiting || registration.active;
-          status.textContent = navigator.serviceWorker.controller && registration.active?.state === 'activated'
+          status.textContent = registration.waiting
+            ? 'App update ready. When all flights are finished, close all app windows and reopen. Saved packages, maps, drafts and pending operations are preserved.'
+            : navigator.serviceWorker.controller && registration.active?.state === 'activated'
             ? 'Offline app shell installed.'
             : (worker?.state === 'redundant' ? 'Offline shell installation failed. Retry with internet access.'
               : 'Installing offline app shell. Keep this page open.');
@@ -28905,6 +28997,21 @@ function _rbcHandlePhotoFile(file) {
         trackWorker();
       } catch (error) {
         status.textContent = 'Offline shell unavailable: ' + error.message;
+      }
+    }
+
+    async function checkOfflineShellUpdate_() {
+      const status = document.getElementById('offline-shell-status');
+      try {
+        const registration = await navigator.serviceWorker.getRegistration('./');
+        if (!registration) throw new Error('Offline shell is not installed.');
+        if (!navigator.onLine) throw new Error('Connect to check for an application update.');
+        await registration.update();
+        status.textContent = registration.waiting
+          ? 'App update ready. When all flights are finished, close all app windows and reopen. Saved packages, maps, drafts and pending operations are preserved.'
+          : 'Update check started. The app will not reload during a flight.';
+      } catch (error) {
+        status.textContent = 'App update check failed: ' + error.message;
       }
     }
 
@@ -29078,7 +29185,8 @@ function _rbcHandlePhotoFile(file) {
         return {
           windDirection: String(document.getElementById('perf-wind-direction')?.value || ''),
           windSpeed: String(document.getElementById('perf-wind-speed')?.value || ''),
-          windConfirmed: !!(window.performanceTab4 && window.performanceTab4.windConfirmed)
+          windConfirmed: !!(window.performanceTab4 && window.performanceTab4.windConfirmed),
+          lastPerformanceResult: window.performanceTab4?.lastPerformanceResult || null
         };
       }
 
@@ -29093,7 +29201,10 @@ function _rbcHandlePhotoFile(file) {
       if (n === 6 && window.enroute6?.flightLegId === window.activeLegFlightId) {
         const enroute = window.enroute6;
         return { fuel: enroute.fuel, waypoints: enroute.waypoints, passedIndex: enroute.passedIndex,
-          fuelHistory: enroute.fuelHistory, fuelHistoryStart: enroute.fuelHistoryStart };
+          fuelHistory: enroute.fuelHistory, fuelHistoryStart: enroute.fuelHistoryStart,
+          takeoffRoll: enroute.takeoffRoll, autoLog: enroute.autoLog, autoPassTrack: enroute.autoPassTrack,
+          directToTargetIdx: enroute.directToTargetIdx, hideDirectToLine: enroute.hideDirectToLine,
+          breadcrumbs: enroute.breadcrumbs };
       }
 
       if (n === 7) {
@@ -29198,6 +29309,13 @@ function _rbcHandlePhotoFile(file) {
         if (Number.isInteger(extra.passedIndex)) window.enroute6.passedIndex = extra.passedIndex;
         if (Array.isArray(extra.fuelHistory)) window.enroute6.fuelHistory = extra.fuelHistory;
         if (extra.fuelHistoryStart) window.enroute6.fuelHistoryStart = extra.fuelHistoryStart;
+        if (extra.takeoffRoll) window.enroute6.takeoffRoll = Object.assign({}, window.enroute6.takeoffRoll, extra.takeoffRoll);
+        if (extra.autoLog) window.enroute6.autoLog = Object.assign({}, window.enroute6.autoLog, extra.autoLog);
+        if (extra.autoPassTrack) window.enroute6.autoPassTrack = Object.assign({}, window.enroute6.autoPassTrack, extra.autoPassTrack);
+        if (extra.directToTargetIdx == null || Number.isInteger(extra.directToTargetIdx)) window.enroute6.directToTargetIdx = extra.directToTargetIdx ?? null;
+        if (typeof extra.hideDirectToLine === 'boolean') window.enroute6.hideDirectToLine = extra.hideDirectToLine;
+        if (Array.isArray(extra.breadcrumbs)) window.enroute6.breadcrumbs = extra.breadcrumbs;
+        window.enroute6._recoveredDraft = true;
         window._refreshRecoveredEnroute_();
         return;
       }
@@ -29295,6 +29413,9 @@ function _rbcHandlePhotoFile(file) {
         }
       });
       window.__tabFieldStateHooksBound = true;
+      window.addEventListener('pagehide', function() {
+        if (window.enroute6?.flightLegId === window.activeLegFlightId) _tabPersistFieldState_(6);
+      });
     }
 
     function switchTab(tabNum) {

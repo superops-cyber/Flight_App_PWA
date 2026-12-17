@@ -48,7 +48,7 @@ test('OAuth uses the verified client, full scopes and deployment, then performs 
   assert.equal(options.headers.Authorization, 'Bearer test-token');
   assert.equal(options.credentials, 'omit');
   assert.equal(JSON.stringify(f.states).includes('test-token'), false);
-  await assert.rejects(f.transport.call('applyFlightSyncOperation', [{}]), /replay is disabled/);
+  await assert.rejects(f.transport.call('applyFlightSyncOperation', [{}]), /writes are disabled/);
   assert.equal(f.requests.length, 1);
 });
 
@@ -84,14 +84,18 @@ test('OAuth denial, HTTP errors, malformed responses, execution errors and failu
   }
 });
 
-test('readiness does not permit writes even if the backend flag is enabled', async () => {
+test('authenticated readiness permits replay only when backend writes are enabled', async () => {
   const f = fixture();
   f.respond({ status: 200, payload: { done: true, response: {
     result: { authenticated: true, protocol: 1, actorKey: 'actor-fixture', writesEnabled: true }
   } } });
   f.grant(); await flush();
+  const ack = { status: 'persisted', operationId: 'fixture', flightLegId: 'TEST-1', revision: 'rev' };
+  f.respond({ status: 200, payload: { done: true, response: { result: ack } } });
+  assert.deepEqual(JSON.parse(JSON.stringify(await f.transport.call('applyFlightSyncOperation', [{ id: 'fixture' }]))), ack);
+  assert.deepEqual(JSON.parse(f.requests[1].options.body).parameters, ['applyFlightSyncOperation', [{ id: 'fixture' }]]);
+  f.offline();
   await assert.rejects(f.transport.call('applyFlightSyncOperation', [{}]), error => error.kind === 'writes-disabled');
-  assert.equal(f.requests.length, 1);
 });
 
 test('mission packages use the same authenticated read-only Execution API transport and pause on failure', async () => {

@@ -17,12 +17,17 @@
   let transport, loading = null;
   function onState(value) {
     status.textContent = value.message;
+    const backendVersion = document.getElementById('flight-backend-version');
+    if (backendVersion) backendVersion.textContent = value.readiness
+      ? 'Backend: ' + (value.readiness.backendVersion || 'not reported by deployed backend')
+      : 'Backend: not connected';
     window.__PWA_FLIGHT_SYNC_READ_READY__ = Boolean(value.readiness);
-    // Phase 2F is read-only even if the remote flag is accidentally enabled.
-    window.__PWA_FLIGHT_SYNC_READY__ = false;
+    const wasReady = window.__PWA_FLIGHT_SYNC_READY__;
+    window.__PWA_FLIGHT_SYNC_READY__ = Boolean(value.authenticated && value.readiness?.writesEnabled);
     recheck.disabled = !value.authenticated || !navigator.onLine;
     window.dispatchEvent(new Event('pwa-flight-sync-state'));
     if (value.readiness) window.dispatchEvent(new Event('pwa-flight-sync-read-ready'));
+    if (!wasReady && window.__PWA_FLIGHT_SYNC_READY__) window.dispatchEvent(new Event('pwa-flight-sync-ready'));
   }
   function loadGoogle() {
     if (window.google?.accounts?.oauth2) return Promise.resolve();

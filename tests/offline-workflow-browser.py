@@ -48,9 +48,20 @@ transfer = {"json": serialized.decode(), "bytes": len(serialized), "digest": has
             "actorKey": fixture["actorKey"]}
 assert all(leg["flightLog"] is None and leg.get("syncRevision") for leg in fixture["pack"]["missions"][0]["legs"].values())
 url = "http://localhost:8000/index.html"
+geo_mock = """Object.defineProperty(navigator, 'geolocation', {configurable:true, value:{
+  watchPosition(ok) {window.testGpsWatches=(window.testGpsWatches||0)+1; window.testGpsCallback=ok; return window.testGpsWatches;},
+  clearWatch() {}
+}});"""
+fix_mock = """() => {
+  const coords={AAA:{lat:-20,lon:-40},ONE:{lat:-20,lon:-39.9},TWO:{lat:-20,lon:-39.8},ZZZ:{lat:-20,lon:-39.7}};
+  window.originalLookupFix = _lookupFix;
+  _lookupFix = fix => coords[fix] || null;
+  window.testSample = (lon,speed=40) => window.testGpsCallback({coords:{latitude:-20,longitude:-40+lon,speed}});
+}"""
 
 with tempfile.TemporaryDirectory(prefix="flightapp-workflow-") as profile, sync_playwright() as pw:
     context = pw.chromium.launch_persistent_context(profile, channel="msedge")
+    context.add_init_script(geo_mock)
     context.add_init_script("""window.google={accounts:{oauth2:{
       initTokenClient(config){return {requestAccessToken(){config.callback({access_token:'fixture-token',expires_in:3600});}};},
       hasGrantedAllScopes(){return true;}
@@ -185,6 +196,58 @@ with tempfile.TemporaryDirectory(prefix="flightapp-workflow-") as profile, sync_
     page.evaluate("""() => {document.querySelectorAll('#tab5 .risk-btn[data-level="1"]').forEach(button=>button.click());nextTab();}""")
     page.wait_for_function("currentTab===6 && window.enroute6?.flightLegId==='ADS26-011-1'")
     assert page.evaluate("window.enroute6.waypoints.length") >= 2
+    real_waypoints = page.evaluate("window.enroute6.waypoints")
+    page.evaluate(fix_mock)
+    page.wait_for_function("typeof window.testGpsCallback==='function'")
+    page.evaluate("""() => {
+      window.enroute6.waypoints=['AAA','ONE','TWO','ZZZ'].map(fix=>({fix}));
+      window.enroute6.passedIndex=0;
+      _enrouteFindMissionAircraft_().Vr0=55;
+      window.testSample(0,0);
+      window.startTakeoffRollMeasurement();
+    }""")
+    assert page.evaluate("window.enroute6.takeoffRoll.active")
+    page.evaluate("window.testSample(.001,40)")
+    assert page.evaluate("window.enroute6.takeoffRoll.vrHit"), page.evaluate("window.enroute6.takeoffRoll")
+    roll = page.evaluate("window.enroute6.takeoffRoll")
+    assert roll["flapSetting"] == 0 and roll["vrKts"] == 55 and roll["startTs"] and roll["vrHitAtTs"]
+    page.evaluate("""() => {window.testSample(.09);window.testSample(.10);
+      window.enroute6.autoPassTrack.armedAtTs=Date.now()-5000;window.testSample(.11);}""")
+    assert page.evaluate("window.enroute6.passedIndex") == 1
+    auto_log = page.evaluate("window.enroute6.autoLog")
+    queue_at_refresh = page.evaluate("localStorage.getItem('mba_outbox_v1')")
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_function("currentTab===6 && window.enroute6?._recoveredDraft && typeof window.testGpsCallback==='function'")
+    assert page.evaluate("window.enroute6.takeoffRoll.vrKts") == roll["vrKts"]
+    assert page.evaluate("window.enroute6.takeoffRoll.distanceAtVrNm") == roll["distanceAtVrNm"]
+    assert page.evaluate("window.enroute6.autoLog.enabled")
+    assert page.evaluate("window.enroute6.autoLog") == auto_log
+    assert page.evaluate("window.enroute6.passedIndex") == 1
+    assert page.evaluate("window.testGpsWatches") == 1
+    assert page.evaluate("localStorage.getItem('mba_outbox_v1')") == queue_at_refresh
+    context.close()
+    context = pw.chromium.launch_persistent_context(profile, channel="msedge", offline=True)
+    context.add_init_script(geo_mock)
+    page = context.pages[0]
+    page.goto(url, wait_until="domcontentloaded")
+    page.wait_for_function("currentTab===6 && window.enroute6?._recoveredDraft && typeof window.testGpsCallback==='function'")
+    page.evaluate(fix_mock)
+    assert page.evaluate("window.enroute6.takeoffRoll.vrHitAtTs") == roll["vrHitAtTs"]
+    assert page.evaluate("window.enroute6.autoLog") == auto_log
+    assert page.evaluate("window.enroute6.passedIndex") == 1
+    page.evaluate("""() => {window.testSample(.19);window.testSample(.20);
+      window.enroute6.autoPassTrack.armedAtTs=Date.now()-5000;window.testSample(.21);startGpsTracking();}""")
+    assert page.evaluate("window.enroute6.passedIndex") == 2
+    assert page.evaluate("window.testGpsWatches") == 1
+    queue_after_navigation = json.loads(page.evaluate("localStorage.getItem('mba_outbox_v1')"))["value"]
+    original_queue = json.loads(queue_at_refresh)["value"]
+    assert queue_after_navigation[:len(original_queue)] == original_queue
+    assert [item["method"] for item in queue_after_navigation].count("saveTakeoffRollToLog") == 1
+    assert [item["method"] for item in queue_after_navigation].count("releaseBrakes") == 1
+    assert sum("Station Passage TWO" in str(item.get("args")) for item in queue_after_navigation) == 1
+    print("PASS: real PWA restores roll, flap/Vr, auto-log and GPS across refresh and browser restart; passes two waypoints")
+    page.locator("#flightapp-dialog-ok").click()
+    page.evaluate("waypoints => {_lookupFix=window.originalLookupFix;window.enroute6.waypoints=waypoints;window.enroute6.passedIndex=0;_tabPersistFieldState_(6);}", real_waypoints)
     page.evaluate("nextTab()")
     page.wait_for_function("currentTab===7 && window.arrival7?.calcReference?.perfRows?.length>0")
     page.evaluate("""() => {

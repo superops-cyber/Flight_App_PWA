@@ -4,7 +4,7 @@
     clientId: '4443926095-89c9cuj6lne2ic79m4bgtoak0ud70ui6.apps.googleusercontent.com',
     deploymentId: 'AKfycbwtCZ-J53L9e2254n_KknyocSVwejSU86kfAMOm03lDkPzriojq1k2U6xhIp0Yjjo-Gag',
     scopes: 'openid email profile https://www.googleapis.com/auth/script.external_request https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/script.send_mail https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email https://mail.google.com/ https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/script.container.ui https://www.googleapis.com/auth/script.scriptapp https://www.googleapis.com/auth/calendar',
-    allowReplay: false
+    allowReplay: true
   });
 
   window.createFlightOAuthTransport = function ({ oauth, fetch: request, online = () => navigator.onLine,
@@ -33,7 +33,7 @@
       if (!methods.includes(action) || !Array.isArray(args)) throw error('Unsupported synchronization request.', 'request');
       if (action === 'applyFlightSyncOperation' &&
           (!config.allowReplay || !readiness?.writesEnabled)) {
-        throw error('Live replay is disabled in this development build.', 'writes-disabled');
+        throw error('Flight synchronization writes are disabled by the backend.', 'writes-disabled');
       }
       usable();
       const attempt = generation;
@@ -81,7 +81,7 @@
           throw error('Backend returned an invalid readiness response.', 'api-response');
         }
         readiness = result;
-        state(result.writesEnabled ? 'Authenticated. Backend writes are enabled; this build still blocks replay.'
+        state(result.writesEnabled ? 'Authenticated. Flight synchronization is enabled; downstream effects are recorded for review.'
           : 'Authenticated read-only connection. Synchronization writes are disabled.');
         return result;
       } catch (failure) {

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'flightdeck-shell-v12';
+const CACHE_NAME = 'flightdeck-shell-v16';
 const ASSETS = [
   './index.html',
   './manifest.json',
@@ -18,7 +18,7 @@ self.addEventListener('install', (e) => {
   e.waitUntil(
     caches.open(CACHE_NAME).then(cache => cache.addAll(ASSETS.map(url => new Request(
       new URL(url, self.registration.scope), { cache: 'reload', mode: 'cors' }
-    )))).then(() => self.skipWaiting())
+    ))))
   );
 });
 
