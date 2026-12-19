@@ -29,7 +29,7 @@
       }
     }
     async function call(action, args) {
-      const methods = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'applyFlightSyncOperation', 'exportOfflineMissionPackage'];
+      const methods = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'applyFlightSyncOperation', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation'];
       if (!methods.includes(action) || !Array.isArray(args)) throw error('Unsupported synchronization request.', 'request');
       if (action === 'applyFlightSyncOperation' &&
           (!config.allowReplay || !readiness?.writesEnabled)) {

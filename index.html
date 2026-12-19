@@ -586,7 +586,7 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.15.3 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.18.1 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -670,6 +670,8 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
     <div style="margin:0 10px 10px;">
       <button id="btn-sync-outbox" type="button" class="btn-flat" onclick="syncOutboxNow()" disabled>Sync queued</button>
       <button id="btn-retry-failed-outbox" type="button" class="btn-flat" onclick="retryFailedOutboxItems()" disabled>Retry failed</button>
+      <button type="button" class="btn-flat" onclick="reconcileOutboxReceipts()">Verify committed receipts</button>
+      <button type="button" class="btn-flat" onclick="exportSyncDiagnostics()">Export sync diagnostics</button>
     </div>
     <div id="flight-sync-review" role="status" style="margin:0 10px 10px;"></div>
 
@@ -26077,6 +26079,21 @@ function _rbcHandlePhotoFile(file) {
       return parts.length >= 2 ? parts[0] + '-' + parts[1] : '';
     }
 
+    function _outboxMissionKey_(item) {
+      const leg = _flightSyncLegId_(item);
+      return String(_missionIdFromLegId_(leg) || item.args?.[0]?.missionId || leg || '').trim();
+    }
+
+    function _outboxMissionHeads_(items) {
+      const seen = new Set();
+      return items.filter(item => {
+        const key = _outboxMissionKey_(item);
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+
     function _flightSyncBaselineKey_(legId) {
       return 'mba_flight_sync_baseline_v1:' + legId;
     }
@@ -26154,7 +26171,7 @@ function _rbcHandlePhotoFile(file) {
       }
       const items = getOutboxItems();
       const conflicts = items.filter(item => item.status === 'conflict').length;
-      const first = items.find(item => FLIGHT_SYNC_METHODS.has(item.method) && _flightSyncLegId_(item));
+      const first = _outboxMissionHeads_(items).find(item => FLIGHT_SYNC_METHODS.has(item.method) && _flightSyncLegId_(item));
       const manual = items.filter(item => !FLIGHT_SYNC_METHODS.has(item.method) || !_flightSyncLegId_(item)).length;
       const state = outboxSyncInProgress ? 'Syncing' : (first?.status === 'conflict' ? 'Conflict'
         : first?.status === 'failed' ? 'Failed' : items.length ? 'Pending' : flightSyncCompleted ? 'Completed' : 'No pending changes');
@@ -26169,17 +26186,16 @@ function _rbcHandlePhotoFile(file) {
       const retryBtn = document.getElementById('btn-retry-failed-outbox');
       if (!btn) return;
 
-      const eligible = getOutboxItems().filter(item => FLIGHT_SYNC_METHODS.has(item.method) && _flightSyncLegId_(item));
+      const eligible = _outboxMissionHeads_(getOutboxItems()).filter(item => FLIGHT_SYNC_METHODS.has(item.method) && _flightSyncLegId_(item));
       const pending = eligible.filter(item => !item.status || item.status === 'pending').length;
       const failed = eligible.filter(item => item.status === 'failed').length;
       btn.textContent = `SYNC QUEUED (${pending})`;
-      btn.disabled = outboxSyncInProgress || !pending || ['failed', 'conflict'].includes(eligible[0]?.status) ||
-        !window.__PWA_FLIGHT_SYNC_READY__;
+      btn.disabled = outboxSyncInProgress || !pending || !window.__PWA_FLIGHT_SYNC_READY__;
       btn.style.opacity = btn.disabled ? '0.6' : '1';
 
       if (retryBtn) {
         retryBtn.textContent = `RETRY FAILED (${failed})`;
-        retryBtn.disabled = outboxSyncInProgress || eligible[0]?.status !== 'failed' || !window.__PWA_FLIGHT_SYNC_READY__;
+        retryBtn.disabled = outboxSyncInProgress || !failed || !window.__PWA_FLIGHT_SYNC_READY__;
         retryBtn.style.opacity = retryBtn.disabled ? '0.6' : '1';
       }
 
@@ -26305,15 +26321,129 @@ function _rbcHandlePhotoFile(file) {
       );
     }
 
+    function _syncCanonical_(value) {
+      const json = JSON.parse(JSON.stringify(value));
+      const encode = item => {
+        if (item === null || typeof item !== 'object') return JSON.stringify(item);
+        if (Array.isArray(item)) return '[' + item.map(encode).join(',') + ']';
+        return '{' + Object.keys(item).sort().map(key => JSON.stringify(key) + ':' + encode(item[key])).join(',') + '}';
+      };
+      return encode(json);
+    }
+
+    function _syncRequestParts_(item) {
+      return [_flightSyncLegId_(item), item.method, item.args, item.queuedAt]
+        .concat(item.missionCreationId ? [item.missionCreationId] : []);
+    }
+
+    async function _syncFingerprint_(item, legacy) {
+      const parts = _syncRequestParts_(item);
+      const data = new TextEncoder().encode(legacy ? JSON.stringify(parts) : _syncCanonical_(parts));
+      const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+      const hash = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''))
+        .replace(/\+/g, '-').replace(/\//g, '_');
+      return legacy ? hash : 'c1:' + hash.replace(/=+$/, '');
+    }
+
+    async function exportSyncDiagnostics() {
+      try {
+        const raw = localStorage.getItem(OFFLINE_CACHE_KEYS.OUTBOX);
+        const items = raw === null ? [] : JSON.parse(raw)?.value;
+        if (!Array.isArray(items)) throw new Error('Pending flight queue has an invalid format.');
+        const operations = await Promise.all(items.map(async item => ({
+          operationId: item.id || '', flightLegId: _flightSyncLegId_(item),
+          missionId: _outboxMissionKey_(item), method: item.method || '',
+          status: item.status || 'pending', attempts: Number(item.attempts || 0),
+          fingerprint: await _syncFingerprint_(item),
+          legacyFingerprintCandidate: await _syncFingerprint_(item, true), error: item.lastError || ''
+        })));
+        const report = { generatedAt: new Date().toISOString(), fingerprintAlgorithm: 'c1: canonical JSON SHA-256 base64url',
+          operations };
+        const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'flight-sync-diagnostics.json';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      } catch (error) {
+        console.warn('Synchronization diagnostics export failed:', error);
+        _flightRecoveryMessage_('Synchronization diagnostics could not be exported: ' + error.message);
+      }
+    }
+
+    function _acknowledgeOutboxItem_(item, result) {
+      const flightLegId = _flightSyncLegId_(item);
+      if (result?.status !== 'persisted' || result.operationId !== item.id ||
+          result.flightLegId !== flightLegId || typeof result.revision !== 'string' || !result.revision) return false;
+      const latest = getOutboxItems();
+      const queued = latest.find(entry => entry.id === item.id);
+      if (!queued || _syncCanonical_(_syncRequestParts_(queued)) !== _syncCanonical_(_syncRequestParts_(item)) ||
+          queued.actorKey !== item.actorKey || queued.revision !== item.revision) return false;
+      if (!_writeFlightLocal_(_flightSyncBaselineKey_(flightLegId),
+        { flightLegId, revision: result.revision, actorKey: item.actorKey || '',
+          missionCreationId: item.missionCreationId || '', packageRevision: item.packageRevision || '' },
+        'flight synchronization baseline')) return false;
+      const remaining = latest.filter(entry => entry.id !== item.id).map(entry => (
+        _flightSyncLegId_(entry) === flightLegId && entry.revision && entry.revision === item.revision &&
+          entry.actorKey === item.actorKey && entry.missionCreationId === item.missionCreationId
+          ? { ...entry, revision: result.revision } : entry
+      ));
+      return setOutboxItems(remaining);
+    }
+
+    async function reconcileOutboxReceipts() {
+      if (!window.__PWA_FLIGHT_SYNC_READ_READY__ || outboxSyncInProgress) {
+        _flightRecoveryMessage_('Connect and authenticate before verifying synchronization receipts.');
+        return;
+      }
+      outboxSyncInProgress = true;
+      updateOutboxButtonState();
+      let verified = 0;
+      const blocked = new Set();
+      try {
+        const raw = localStorage.getItem(OFFLINE_CACHE_KEYS.OUTBOX);
+        if (raw !== null && !Array.isArray(JSON.parse(raw)?.value)) {
+          throw new Error('Pending flight queue has an invalid format.');
+        }
+        while (true) {
+          const item = _outboxMissionHeads_(getOutboxItems()).find(entry =>
+            !blocked.has(_outboxMissionKey_(entry)) && FLIGHT_SYNC_METHODS.has(entry.method) && _flightSyncLegId_(entry));
+          if (!item) break;
+          const result = await window.__PWA_HTTP_TRANSPORT__('reconcileFlightSyncOperation',
+            [{ ...item, flightLegId: _flightSyncLegId_(item) }]);
+          if (result?.status === 'persisted') {
+            if (!_acknowledgeOutboxItem_(item, result)) throw new Error('Verified receipt could not be saved locally.');
+            verified++;
+          } else {
+            blocked.add(_outboxMissionKey_(item));
+            if (result?.status !== 'not-found') {
+              _flightRecoveryMessage_('Receipt not verified for ' + item.id + ': ' + (result?.error || 'Invalid response'));
+            }
+          }
+        }
+        if (window.M) M.toast({ html: verified + ' committed receipt(s) verified; other operations remain queued.', classes: 'blue' });
+      } catch (error) {
+        console.warn('Receipt reconciliation failed:', error);
+        _flightRecoveryMessage_('Receipt verification stopped; remaining operations are preserved: ' + error.message);
+      } finally {
+        outboxSyncInProgress = false;
+        updateOutboxButtonState();
+      }
+      if (window.__PWA_FLIGHT_SYNC_READY__) processOutboxQueue();
+    }
+
     async function processOutboxQueue() {
       if (!window.__PWA_FLIGHT_SYNC_READY__ || outboxSyncInProgress) return;
       outboxSyncInProgress = true;
       updateOutboxButtonState();
       let committed = false;
+      const blocked = new Set();
       try {
         while (window.__PWA_FLIGHT_SYNC_READY__) {
-          const item = getOutboxItems().find(entry => FLIGHT_SYNC_METHODS.has(entry.method) && _flightSyncLegId_(entry));
-          if (!item || ['failed', 'conflict'].includes(item.status)) break;
+          const item = _outboxMissionHeads_(getOutboxItems()).find(entry =>
+            !blocked.has(_outboxMissionKey_(entry)) && FLIGHT_SYNC_METHODS.has(entry.method) &&
+            _flightSyncLegId_(entry) && !['failed', 'conflict'].includes(entry.status));
+          if (!item) break;
           const flightLegId = _flightSyncLegId_(item);
           let result;
           try {
@@ -26326,15 +26456,7 @@ function _rbcHandlePhotoFile(file) {
           if (!latest.some(entry => entry.id === item.id)) break;
           if (result?.status === 'persisted' && result.operationId === item.id &&
               result.flightLegId === flightLegId && typeof result.revision === 'string' && result.revision) {
-            if (!_writeFlightLocal_(_flightSyncBaselineKey_(flightLegId),
-              { flightLegId, revision: result.revision, actorKey: item.actorKey || '',
-                missionCreationId: item.missionCreationId || '',
-                packageRevision: item.packageRevision || '' }, 'flight synchronization baseline')) break;
-            const remaining = latest.filter(entry => entry.id !== item.id).map(entry => (
-              _flightSyncLegId_(entry) === flightLegId && entry.revision && entry.revision === item.revision
-                ? { ...entry, revision: result.revision } : entry
-            ));
-            if (!setOutboxItems(remaining)) break;
+            if (!_acknowledgeOutboxItem_(item, result)) break;
             flightSyncRetryCount = 0;
             committed = true;
             continue;
@@ -26355,7 +26477,7 @@ function _rbcHandlePhotoFile(file) {
               else window.__PWA_PROBE_BACKEND__?.();
             }, delay);
           }
-          break;
+          blocked.add(_outboxMissionKey_(item));
         }
         if (committed && !getOutboxItems().length) flightSyncCompleted = true;
       } finally {

@@ -88,7 +88,8 @@ function client(dir, options = {}) {
     storage.write({ ...storage.read(), ['mission:' + missionId]: JSON.stringify({ value: context.window.currentBriefingMission }) });
   }
   const names = ['cacheSet', 'cacheGet', 'getCacheEnvelope', 'getOutboxItems', 'setOutboxItems', 'getFailedOutboxCount',
-    '_flightSyncLegId_', '_flightSyncBaselineKey_',
+    '_flightSyncLegId_', '_missionIdFromLegId_', '_outboxMissionKey_', '_outboxMissionHeads_', '_flightSyncBaselineKey_',
+    '_syncCanonical_', '_syncRequestParts_', '_acknowledgeOutboxItem_', 'reconcileOutboxReceipts',
     'retryFailedOutboxItems', 'executeServerMethod', 'enqueueOutboxAction', 'runOrQueueServerAction',
     'processOutboxQueue', '_tabFieldStateKey_', '_tabCollectFieldState_', '_tabPersistFieldState_',
     '_tabRestoreFieldState_', '_isLegComplete_', '_firstPendingLeg_', 'getActiveLeg_',
@@ -490,6 +491,109 @@ if (process.argv[2] === '--fixture-child') {
     const connected = (transport = s.transport) => client(dir, { online: true, sync: true, transport });
     return { dir, s, offline, connected };
   }
+
+  test('canonical fingerprints ignore nested object order but preserve array order', t => {
+    const { offline, s } = syncFixture(t);
+    offline.baseline(s.send('pwaOfflineSyncAPI', ['getFlightSyncBaseline', [A]]));
+    offline.queue('saveMissionToLog', { ...first, extra: { b: 2, a: { y: 1, x: [1, 2] } } });
+    const operation = offline.pending()[0];
+    const reordered = { ...operation, args: [{ extra: { a: { x: [1, 2], y: 1 }, b: 2 },
+      ...first }] };
+    const api = (action, op) => s.send('pwaOfflineSyncAPI', [action, [op]]);
+    assert.equal(api('applyFlightSyncOperation', operation).status, 'persisted');
+    assert.equal(api('applyFlightSyncOperation', reordered).duplicate, true);
+    assert.equal(api('reconcileFlightSyncOperation', reordered).status, 'persisted');
+    reordered.args[0].extra.a.x.reverse();
+    assert.equal(api('applyFlightSyncOperation', reordered).status, 'conflict');
+    assert.equal(api('reconcileFlightSyncOperation', reordered).status, 'conflict');
+    assert.match(s.store.read().review[1][3], /^c1:/);
+  });
+
+  test('legacy receipts require exact digest or provable original payload, never an assumed match', t => {
+    const { offline, s } = syncFixture(t);
+    offline.baseline(s.send('pwaOfflineSyncAPI', ['getFlightSyncBaseline', [A]]));
+    offline.queue('saveMissionToLog', { ...first, extra: { b: 2, a: 1 } });
+    const op = offline.pending()[0];
+    const api = (action, item) => s.send('pwaOfflineSyncAPI', [action, [item]]);
+    assert.equal(api('applyFlightSyncOperation', op).status, 'persisted');
+    const state = s.store.read();
+    state.review[1][3] = s.context._offlineSyncDigest_(s.context._offlineSyncRequestParts_(op));
+    state.review[1][9] = '';
+    s.store.write(state);
+    assert.equal(api('reconcileFlightSyncOperation', op).duplicate, true);
+    const reordered = { ...op, args: [{ extra: { a: 1, b: 2 }, ...first }] };
+    assert.equal(api('reconcileFlightSyncOperation', reordered).status, 'conflict');
+    const withPayload = s.store.read();
+    withPayload.review[1][9] = JSON.stringify(op.args);
+    s.store.write(withPayload);
+    assert.equal(api('reconcileFlightSyncOperation', reordered).duplicate, true);
+    reordered.args[0].extra.a = 8;
+    assert.equal(api('reconcileFlightSyncOperation', reordered).status, 'conflict');
+    assert.equal(api('reconcileFlightSyncOperation', { ...op, actorKey: 'wrong' }).status, 'conflict');
+    assert.equal(s.store.read().review.length, 2);
+  });
+
+  test('verified reconciliation removes only a matching committed head and advances its successor', async t => {
+    const { offline, s, dir } = syncFixture(t);
+    offline.baseline(s.send('pwaOfflineSyncAPI', ['getFlightSyncBaseline', [A]]));
+    offline.queue('saveMissionToLog', { ...first, startTach: 410.3 });
+    offline.queue('saveMissionToLog', { ...first, startTach: 410.4 });
+    const op = offline.pending()[0];
+    const receipt = s.send('pwaOfflineSyncAPI', ['applyFlightSyncOperation', [op]]);
+    assert.equal(receipt.status, 'persisted');
+    const items = offline.pending();
+    items[0].status = 'conflict';
+    offline.context.setOutboxItems(items);
+    const c = client(dir, { online: true, transport: (action, args) => s.send('pwaOfflineSyncAPI', [action, args]) });
+    c.context.window.__PWA_FLIGHT_SYNC_READ_READY__ = true;
+    await c.context.reconcileOutboxReceipts();
+    assert.equal(c.pending().length, 1);
+    assert.equal(c.pending()[0].revision, receipt.revision);
+    assert.equal(s.store.read().review.length, 2);
+    c.context.window.__PWA_FLIGHT_SYNC_READY__ = true;
+    await c.context.processOutboxQueue();
+    assert.equal(c.pending().length, 0);
+    assert.equal(s.send('getFlightLogData', [A]).startTach, 410.4);
+  });
+
+  test('unverified or interrupted receipt checks leave queued data unchanged', async t => {
+    const { offline, s, dir } = syncFixture(t);
+    offline.baseline(s.send('pwaOfflineSyncAPI', ['getFlightSyncBaseline', [A]]));
+    offline.queue('saveMissionToLog', first);
+    const original = offline.pending();
+    const c = client(dir, { online: true, transport: (action, args) => s.send('pwaOfflineSyncAPI', [action, args]) });
+    c.context.window.__PWA_FLIGHT_SYNC_READ_READY__ = true;
+    await c.context.reconcileOutboxReceipts();
+    assert.deepEqual(c.pending(), original);
+    c.context.window.__PWA_HTTP_TRANSPORT__ = async () => { throw Error('Interrupted connection'); };
+    await c.context.reconcileOutboxReceipts();
+    assert.deepEqual(c.pending(), original);
+    assert.match(c.status.textContent, /Interrupted connection/);
+    c.context.localStorage.setItem(outbox, '{"value":');
+    await c.context.reconcileOutboxReceipts();
+    assert.equal(c.context.localStorage.getItem(outbox), '{"value":');
+    assert.match(c.status.textContent, /Receipt verification stopped/);
+  });
+
+  test('a mission conflict preserves later legs while unrelated missions replay in order', async t => {
+    const dir = fixture(t), offline = client(dir);
+    const other = 'TEST27-002-01';
+    offline.queue('saveMissionToLog', { ...first, flightLegId: A });
+    offline.queue('saveMissionToLog', { ...second, flightLegId: B });
+    offline.queue('saveMissionToLog', { ...first, flightLegId: other, startTach: 1 });
+    offline.queue('saveMissionToLog', { ...first, flightLegId: other, startTach: 2 });
+    const calls = [];
+    const connected = client(dir, { online: true, sync: true, transport: async (action, [op]) => {
+      calls.push(op.args[0].startTach);
+      return op.flightLegId === A ? { status: 'conflict', error: 'fixture conflict' }
+        : { status: 'persisted', operationId: op.id, flightLegId: op.flightLegId, revision: 'next' };
+    } });
+    await connected.context.processOutboxQueue();
+    assert.deepEqual(calls, [first.startTach, 1, 2]);
+    assert.deepEqual(connected.pending().map(item => [item.flightLegId, item.status]), [[A, 'conflict'], [B, 'pending']]);
+    await connected.context.processOutboxQueue();
+    assert.equal(calls.length, 3);
+  });
 
   test('replay rejects previous mission creations, including duplicate acknowledgements after immediate ID reuse', t => {
     const dir = fixture(t), s = server(dir, true), offline = client(dir);
