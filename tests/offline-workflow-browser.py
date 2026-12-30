@@ -1,6 +1,7 @@
 """Use the real exporter fixture and existing UI/calculators, with no live Google requests."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -15,6 +16,22 @@ const file=path.join(process.cwd(),'scripts','test-offline-package.js');
 const prefix=fs.readFileSync(file,'utf8').split(/\ntest\(/)[0];
 const {fixture,harness}=new Function('require','__dirname',prefix+'\nreturn {fixture,harness};')(require,path.dirname(file));
 const tables=fixture(1);
+const crewScenario=process.env.FLIGHT_CREW_SCENARIO||'solo';
+if(crewScenario!=='solo'){
+  const pilots=tables.DB_Pilots;
+  pilots[0].push('PERSON_TYPE');pilots[1].push('PILOT');
+  const student=pilots[0].map(header=>({
+    NAME:'Test Student',EMAIL:'student@example.org',STAFF_ID:'S1',ACTIVE:'Y',PRIMARY_ROLE:'STUDENT',
+    WEIGHT_KGS:68,PERSON_TYPE:'STUDENT'
+  }[header]||''));
+  pilots.push(student);
+  tables.DB_Dispatch.slice(1).forEach(row=>{
+    row[5]='Test Student';
+    const raw=JSON.parse(row[9]);
+    raw.pax=[{name:'Passenger',weight:70,cargo:5},{name:'Second Passenger',weight:60},{name:'Third Passenger',weight:60}];
+    row[9]=JSON.stringify(raw);
+  });
+}
 tables.DB_Dispatch.slice(1).forEach((row,i)=>{row[0]='ADS26-011-'+(i+1);row[1]='ADS26-011';row[11]='APPROVED';});
 tables.SCHED_Config.push(['DUTY_TOUCH_AND_GO_CONFIRM_KTS','40','Y']);
 const multipliers=tables.Performance_Multipliers;
@@ -167,11 +184,18 @@ with tempfile.TemporaryDirectory(prefix="flightapp-workflow-") as profile, sync_
         assert offline["landingRollM"] == online["landingRollM"], (offline, online)
     # Continue through actual W&B gate, then prepare the existing takeoff calculator UI.
     page.evaluate("""() => {for(const [id,seat] of Object.entries(window.wbData.seats)){
-      if(seat.passenger && seat.passenger.name!==window.wbData.pilot){
+      if(seat.passenger){
         const input=document.getElementById('weight-input-'+id);
-        input.value='70';window.verifyPassengerWeight(id);
+        input.value=String(seat.passenger.weight);window.verifyPassengerWeight(id);
       }
     }}""")
+    if os.environ.get("FLIGHT_CREW_SCENARIO", "solo") != "solo":
+        assert page.evaluate("window.wbData.seats['Pilot Seat'].passenger.name") == "Test Student"
+        assert page.evaluate("window.wbData.seats['Copilot Seat'].passenger.name") == "Test Pilot"
+        assert page.evaluate("flightCrewPOB(window.currentBriefingMission,window.currentBriefingMission.legs[0])") == 5
+        page.evaluate("window.swapCrewSeats()")
+        assert page.evaluate("window.wbData.seats['Pilot Seat'].passenger.name") == "Test Pilot"
+        assert page.evaluate("wbBuildPaxForSync_().filter(p=>p.name==='Test Student').length") == 0
     page.evaluate("switchTab(4)")
     page.wait_for_function("currentTab===4 && window.performanceTab4?.calcReference?.perfRows?.length>0")
     print("PASS: identical W&B and backend/offline performance inputs and outputs, including humidity categories")
@@ -224,6 +248,8 @@ with tempfile.TemporaryDirectory(prefix="flightapp-workflow-") as profile, sync_
     assert page.evaluate("window.enroute6.autoLog") == auto_log
     assert page.evaluate("window.enroute6.passedIndex") == 1
     assert page.evaluate("window.testGpsWatches") == 1
+    if os.environ.get("FLIGHT_CREW_SCENARIO", "solo") != "solo":
+        assert page.evaluate("readCachedWBPayload_('ADS26-011-1').seats['Pilot Seat'].passenger.name") == "Test Pilot"
     assert page.evaluate("localStorage.getItem('mba_outbox_v1')") == queue_at_refresh
     context.close()
     context = pw.chromium.launch_persistent_context(profile, channel="msedge", offline=True)
@@ -239,6 +265,8 @@ with tempfile.TemporaryDirectory(prefix="flightapp-workflow-") as profile, sync_
       window.enroute6.autoPassTrack.armedAtTs=Date.now()-5000;window.testSample(.21);startGpsTracking();}""")
     assert page.evaluate("window.enroute6.passedIndex") == 2
     assert page.evaluate("window.testGpsWatches") == 1
+    if os.environ.get("FLIGHT_CREW_SCENARIO", "solo") != "solo":
+        assert page.evaluate("readCachedWBPayload_('ADS26-011-1').seats['Pilot Seat'].passenger.name") == "Test Pilot"
     queue_after_navigation = json.loads(page.evaluate("localStorage.getItem('mba_outbox_v1')"))["value"]
     original_queue = json.loads(queue_at_refresh)["value"]
     assert queue_after_navigation[:len(original_queue)] == original_queue
@@ -348,8 +376,8 @@ with tempfile.TemporaryDirectory(prefix="flightapp-workflow-") as profile, sync_
     assert page.evaluate("_pendingFlightLog_('ADS26-011-2').startTach") == "101.5"
     assert page.evaluate("_packageLegData_('ADS26-011-2').flightLog") is None
     page.evaluate("""() => {for(const [id,seat] of Object.entries(window.wbData.seats)){
-      if(seat.passenger && seat.passenger.name!==window.wbData.pilot){
-        document.getElementById('weight-input-'+id).value='70';window.verifyPassengerWeight(id);
+      if(seat.passenger){
+        document.getElementById('weight-input-'+id).value=String(seat.passenger.weight);window.verifyPassengerWeight(id);
       }
     } switchTab(4);}""")
     page.wait_for_function("currentTab===4 && window.performanceTab4?.calcReference?.perfRows?.length>0")
