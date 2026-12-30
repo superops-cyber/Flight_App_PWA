@@ -586,7 +586,7 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.29.1 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.30.1 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -659,7 +659,7 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
     <section id="flight-oauth-panel" hidden style="margin:10px; padding:10px; border:1px solid #ccc;">
       <strong>Development Google connection</strong>
       <p>Uses the verified Flight App API deployment. Google requests the existing full project scopes, including write/service permissions.
-      This build blocks live replay; offline drafts remain available without authorization.</p>
+      Authenticated development synchronization replays saved operations when enabled by the backend. Offline drafts remain available without authorization.</p>
       <button id="flight-oauth-authorize" type="button">Authorize with Google</button>
       <button id="flight-oauth-check" type="button" disabled>Check backend readiness</button>
       <label>Offline package window
@@ -673,6 +673,7 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
       <button type="button" class="btn-flat" onclick="reconcileOutboxReceipts()">Verify committed receipts</button>
       <button type="button" class="btn-flat" onclick="recoverLegacyBriefingReceipt()">Recover ADS26-003-2 briefing</button>
       <button type="button" class="btn-flat" onclick="exportSyncDiagnostics()">Export sync diagnostics</button>
+      <button type="button" class="btn-flat" onclick="reconcileDeferredEffects()">Reconcile database effects</button>
     </div>
     <div id="flight-sync-review" role="status" style="margin:0 10px 10px;"></div>
 
@@ -26069,9 +26070,15 @@ function _rbcHandlePhotoFile(file) {
 
     function _flightSyncLegId_(action) {
       if (action.flightLegId) return action.flightLegId;
+      if (action.method === 'logFuelChange') return String(action.args?.[4] || '');
       const first = action.args?.[0];
       return typeof first === 'string' && ['saveWBToLog', 'saveTakeoffRollToLog'].includes(action.method) ? first
         : String(first?.flightLegId || '');
+    }
+
+    function _flightSyncEligible_(item) {
+      return FLIGHT_SYNC_METHODS.has(item.method) &&
+        (!!_flightSyncLegId_(item) || item.method === 'logFuelChange');
     }
 
     // Mirrors the backend missionIdFromFlightLeg_: ADS26-011-1 -> ADS26-011.
@@ -26082,6 +26089,7 @@ function _rbcHandlePhotoFile(file) {
 
     function _outboxMissionKey_(item) {
       const leg = _flightSyncLegId_(item);
+      if (!leg && item.method === 'logFuelChange') return 'fuel-cache:' + String(item.args?.[0] || '');
       return String(_missionIdFromLegId_(leg) || item.args?.[0]?.missionId || leg || '').trim();
     }
 
@@ -26140,15 +26148,51 @@ function _rbcHandlePhotoFile(file) {
         const review = await window.__PWA_HTTP_TRANSPORT__('getFlightSyncReview', []);
         panel.textContent = '';
         const heading = document.createElement('strong');
-        heading.textContent = `Deferred effects needing review: ${review.length}`;
+        heading.textContent = 'Database effect reconciliation (notifications remain deferred)';
         panel.appendChild(heading);
         for (const entry of review) {
           const row = document.createElement('div');
-          row.textContent = `${entry.flightLegId} | ${entry.operationId}: ${entry.effects.join(', ')}`;
+          const effects = Array.isArray(entry.effects) ? entry.effects.map(label => label + ': pending verification')
+            : entry.effects.items.map(effect => effect.key + ': ' + effect.status + (effect.detail ? ' (' + effect.detail + ')' : ''));
+          row.textContent = `${entry.flightLegId || 'Standalone fuel'} | ${entry.operationId}: ${effects.join(', ')}`;
           panel.appendChild(row);
         }
       } catch (error) {
         panel.textContent = 'Could not load deferred effects: ' + error.message;
+      }
+    }
+
+    async function reconcileDeferredEffects() {
+      if (!window.__PWA_FLIGHT_SYNC_READY__ || outboxSyncInProgress) {
+        _flightRecoveryMessage_('Authenticate with development synchronization enabled before reconciling database effects.');
+        return;
+      }
+      if (!await window.flightAppConfirm(
+        'Verify deferred entries against committed flights, then reconcile eligible database effects? Original receipts are preserved. No flight operations, emails or Chat messages will be replayed.',
+        { title: 'Reconcile development database effects' })) return;
+      outboxSyncInProgress = true;
+      updateOutboxButtonState();
+      const outcomes = [];
+      try {
+        const entries = await window.__PWA_HTTP_TRANSPORT__('getFlightSyncReview', []);
+        for (const entry of entries) {
+          if (!['recordDebriefLog', 'submitRunwayApprovalRequest', 'logFuelChange'].includes(entry.method)) continue;
+          const request = { operationId: entry.operationId };
+          const verified = await window.__PWA_HTTP_TRANSPORT__('reconcileFlightSyncEffects', [request]);
+          const result = verified?.status === 'verified'
+            ? await window.__PWA_HTTP_TRANSPORT__('reconcileFlightSyncEffects',
+              [{ ...request, authorized: true, evidence: verified.evidence }]) : verified;
+          outcomes.push(entry.operationId + ': ' + (result?.status || 'invalid response') +
+            (result?.error ? ' (' + result.error + ')' : ''));
+        }
+        _flightRecoveryMessage_(outcomes.join('\n') || 'No eligible deferred database effects.');
+      } catch (error) {
+        console.warn('Database effect reconciliation stopped:', error);
+        _flightRecoveryMessage_('Reconciliation stopped; receipts and pending effects are preserved: ' + error.message);
+      } finally {
+        outboxSyncInProgress = false;
+        updateOutboxButtonState();
+        await _refreshFlightSyncReview_();
       }
     }
 
@@ -26172,10 +26216,10 @@ function _rbcHandlePhotoFile(file) {
       }
       const items = getOutboxItems();
       const conflicts = items.filter(item => item.status === 'conflict').length;
-      const first = _outboxMissionHeads_(items).find(item => FLIGHT_SYNC_METHODS.has(item.method) && _flightSyncLegId_(item));
-      const manual = items.filter(item => !FLIGHT_SYNC_METHODS.has(item.method) || !_flightSyncLegId_(item)).length;
+      const first = _outboxMissionHeads_(items).find(_flightSyncEligible_);
+      const manual = items.filter(item => !_flightSyncEligible_(item)).length;
       const state = outboxSyncInProgress ? 'Syncing' : (first?.status === 'conflict' ? 'Conflict'
-        : first?.status === 'failed' ? 'Failed' : items.length ? 'Pending' : flightSyncCompleted ? 'Completed' : 'No pending changes');
+        : first?.status === 'failed' ? 'Failed' : items.length ? 'Pending' : flightSyncCompleted ? 'Outbox synchronized; check database effects below' : 'No pending changes');
       el.textContent = `${state}: ${pending} pending, ${failed} failed, ${conflicts} conflict, ${manual} manual review` +
         (first?.lastError ? ` | ${first.flightLegId || _flightSyncLegId_(first)}: ${first.lastError}` : '') +
         (!window.__PWA_FLIGHT_SYNC_READY__ && items.length ? ' | Waiting for authenticated sync connection' : '');
@@ -26187,7 +26231,7 @@ function _rbcHandlePhotoFile(file) {
       const retryBtn = document.getElementById('btn-retry-failed-outbox');
       if (!btn) return;
 
-      const eligible = _outboxMissionHeads_(getOutboxItems()).filter(item => FLIGHT_SYNC_METHODS.has(item.method) && _flightSyncLegId_(item));
+      const eligible = _outboxMissionHeads_(getOutboxItems()).filter(_flightSyncEligible_);
       const pending = eligible.filter(item => !item.status || item.status === 'pending').length;
       const failed = eligible.filter(item => item.status === 'failed').length;
       btn.textContent = `SYNC QUEUED (${pending})`;
@@ -26206,7 +26250,7 @@ function _rbcHandlePhotoFile(file) {
       if (!window.__PWA_FLIGHT_SYNC_READY__ || outboxSyncInProgress) return;
       const items = getOutboxItems();
       const updated = items.map(item => {
-        if (item.status !== 'failed' || !FLIGHT_SYNC_METHODS.has(item.method) || !_flightSyncLegId_(item)) return item;
+        if (item.status !== 'failed' || !_flightSyncEligible_(item)) return item;
         return {
           ...item,
           status: 'pending',
@@ -26264,7 +26308,8 @@ function _rbcHandlePhotoFile(file) {
         ? (packageBaseline && baseline?.packageRevision === packageBaseline.revision && baseline.actorKey === packageBaseline.actorKey
           ? baseline : packageBaseline)
         : baseline;
-      const binding = previous || currentBaseline;
+      const binding = previous || currentBaseline || (!legId && action.method === 'logFuelChange'
+        ? { actorKey: pack?.syncActorKey || window.__PWA_OAUTH_ACTOR_KEY__?.() || '' } : null);
       items.push({
         id: 'outbox_' + crypto.randomUUID(),
         method: String(action.method || '').trim(),
@@ -26380,7 +26425,7 @@ function _rbcHandlePhotoFile(file) {
       const queued = latest.find(entry => entry.id === item.id);
       if (!queued || _syncCanonical_(_syncRequestParts_(queued)) !== _syncCanonical_(_syncRequestParts_(item)) ||
           queued.actorKey !== item.actorKey || queued.revision !== item.revision) return false;
-      if (!_writeFlightLocal_(_flightSyncBaselineKey_(flightLegId),
+      if (flightLegId && !_writeFlightLocal_(_flightSyncBaselineKey_(flightLegId),
         { flightLegId, revision: result.revision, actorKey: item.actorKey || '',
           missionCreationId: item.missionCreationId || '', packageRevision: item.packageRevision || '' },
         'flight synchronization baseline')) return false;
@@ -26454,7 +26499,7 @@ function _rbcHandlePhotoFile(file) {
         }
         while (true) {
           const item = _outboxMissionHeads_(getOutboxItems()).find(entry =>
-            !blocked.has(_outboxMissionKey_(entry)) && FLIGHT_SYNC_METHODS.has(entry.method) && _flightSyncLegId_(entry));
+            !blocked.has(_outboxMissionKey_(entry)) && _flightSyncEligible_(entry));
           if (!item) break;
           const result = await window.__PWA_HTTP_TRANSPORT__('reconcileFlightSyncOperation',
             [{ ...item, flightLegId: _flightSyncLegId_(item) }]);
@@ -26488,8 +26533,7 @@ function _rbcHandlePhotoFile(file) {
       try {
         while (window.__PWA_FLIGHT_SYNC_READY__) {
           const item = _outboxMissionHeads_(getOutboxItems()).find(entry =>
-            !blocked.has(_outboxMissionKey_(entry)) && FLIGHT_SYNC_METHODS.has(entry.method) &&
-            _flightSyncLegId_(entry) && !['failed', 'conflict'].includes(entry.status));
+            !blocked.has(_outboxMissionKey_(entry)) && _flightSyncEligible_(entry) && !['failed', 'conflict'].includes(entry.status));
           if (!item) break;
           const flightLegId = _flightSyncLegId_(item);
           let result;

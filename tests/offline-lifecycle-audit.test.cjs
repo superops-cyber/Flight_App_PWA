@@ -52,7 +52,8 @@ function client(dir, options = {}) {
   const context = {
     window: {}, activeMission: null, currentTab: 1, TAB_FIELD_STATE_PREFIX: 'mba_tab_field_state_v2',
     ACTIVE_FLIGHT_KEY: 'mba_active_flight_v1',
-    FLIGHT_SYNC_METHODS: new Set(['saveMissionToLog', 'recordDebriefLog', 'recordArrivalOnBlocks', 'releaseBrakes', 'saveWBToLog']),
+    FLIGHT_SYNC_METHODS: new Set(['saveMissionToLog', 'recordDebriefLog', 'recordArrivalOnBlocks', 'releaseBrakes',
+      'saveWBToLog', 'logFuelChange', 'submitRunwayApprovalRequest']),
     crypto, navigator: { onLine: !!options.online },
     flightSyncCompleted: false, flightSyncRetryTimer: null, flightSyncRetryCount: 0,
     _refreshFlightSyncReview_() {},
@@ -88,7 +89,7 @@ function client(dir, options = {}) {
     storage.write({ ...storage.read(), ['mission:' + missionId]: JSON.stringify({ value: context.window.currentBriefingMission }) });
   }
   const names = ['cacheSet', 'cacheGet', 'getCacheEnvelope', 'getOutboxItems', 'setOutboxItems', 'getFailedOutboxCount',
-    '_flightSyncLegId_', '_missionIdFromLegId_', '_outboxMissionKey_', '_outboxMissionHeads_', '_flightSyncBaselineKey_',
+    '_flightSyncLegId_', '_flightSyncEligible_', '_missionIdFromLegId_', '_outboxMissionKey_', '_outboxMissionHeads_', '_flightSyncBaselineKey_',
     '_syncCanonical_', '_syncRequestParts_', '_acknowledgeOutboxItem_', 'reconcileOutboxReceipts',
     'retryFailedOutboxItems', 'executeServerMethod', 'enqueueOutboxAction', 'runOrQueueServerAction',
     'processOutboxQueue', '_tabFieldStateKey_', '_tabCollectFieldState_', '_tabPersistFieldState_',
@@ -209,8 +210,8 @@ function server(dir, enableSync = false) {
       store.write(state);
       if (failBatch === 'after') { failBatch = null; throw Error('Simulated batch acknowledgement loss'); }
     } } },
-    _toolsAddDebriefSquawksToAircraft_: () => effects.push('squawks'),
-    _dutyPersistOnboardAlunoRowsFromFlight_: () => effects.push('duty'),
+    _toolsAddDebriefSquawksToAircraft_: () => { effects.push('squawks'); return { added: 1 }; },
+    _dutyPersistOnboardAlunoRowsFromFlight_: () => { effects.push('duty'); return []; },
     invalidateScheduledMissionsCache_: () => effects.push('invalidate'),
     _syncDispatchMissionStatusForFlightLeg_: () => effects.push('dispatch'),
     _sendPostFlightReportToStudent_: () => effects.push('post-flight report')
@@ -292,6 +293,28 @@ test('authentication expiry during replay preserves the pending operation byte-f
   await connected.context.processOutboxQueue();
   assert.equal(JSON.stringify(connected.pending()), before);
   assert.equal(calls, 1);
+});
+
+test('standalone fuel transactions persist offline, bind to the downloaded account and replay in cache order without a flight baseline', async t => {
+  const dir = fixture(t), offline = client(dir);
+  offline.context._offlinePackageSnapshot = { state: 'complete', pack: { syncActorKey: 'fixture-actor' } };
+  offline.queue('logFuelChange', 'CACHE-A', -20, 'PT-TEST', 'Test Pilot');
+  offline.queue('logFuelChange', 'CACHE-A', -30, 'PT-TEST', 'Test Pilot');
+  offline.queue('logFuelChange', 'CACHE-B', 100, 'PT-TEST', 'Test Pilot');
+  const before = offline.pending();
+  assert.ok(before.every(item => item.actorKey === 'fixture-actor' && item.flightLegId === ''));
+  assert.equal(offline.context._flightSyncLegId_({ method: 'logFuelChange', args: ['A', 1, 'PT', 'Pilot', A] }), A);
+  assert.equal(client(dir).pending().length, 3);
+  const calls = [];
+  const connected = client(dir, { online: true, sync: true, transport: async (method, [op]) => {
+    assert.equal(method, 'applyFlightSyncOperation');
+    calls.push(op.args[1]);
+    return { status: 'persisted', operationId: op.id, flightLegId: '', revision: 'fuel:' + op.id };
+  } });
+  await connected.context.processOutboxQueue();
+  assert.deepEqual(calls, [-20, -30, 100]);
+  assert.equal(connected.pending().length, 0);
+  assert.equal(connected.context.getCacheEnvelope(connected.context._flightSyncBaselineKey_('')), null);
 });
 
 test('Execution API replay refuses an operation from another account or without identity binding', t => {
@@ -914,7 +937,7 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(s.log.read().slice(1).filter(row => row[0] === A).length, 2);
   });
 
-  test('flight and Dispatch changes commit while maintenance, duty, training, email and Chat remain for review', async t => {
+  test('flight and Dispatch commit while database effects run and unavailable effects remain explicitly failed', async t => {
     const { dir, offline, s, connected } = syncFixture(t);
     offline.queue('saveWBToLog', A, { weightKg: 1220 });
     offline.queue('releaseBrakes', { flightLegId: A, missionId, riskTotal: 7, chatMessage: 'Fixture dispatch' });
@@ -937,12 +960,15 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(s.store.read().dispatch[1][11], 'In-Flight');
     assert.equal(s.store.read().dispatch[2][11], 'In-Flight');
     assert.equal(s.log.read().length, 3);
-    assert.ok(s.effects.every(effect => effect === 'invalidate'));
+    assert.ok(s.effects.every(effect => ['invalidate', 'squawks', 'duty'].includes(effect)));
     const review = s.transport('getFlightSyncReview', []);
     assert.equal(review.length, 2);
     assert.ok(review.every(entry => entry.flightLegId === A && entry.operationId));
-    assert.deepEqual(review.flatMap(entry => entry.effects), ['Google Chat', 'Aircraft maintenance and tach',
-      'Duty records', 'Post-flight email eligibility', 'Training records and lesson evaluation']);
+    const effects = review.flatMap(entry => entry.effects.items);
+    assert.equal(effects.find(item => item.key === 'maintenance_discrepancies').status, 'completed');
+    assert.equal(effects.find(item => item.key === 'aircraft_tach').status, 'failed');
+    assert.equal(effects.find(item => item.key === 'training_evaluation').status, 'failed');
+    assert.ok(effects.filter(item => item.key === 'external_notifications').every(item => item.status === 'review_required'));
   });
 
   test('stale and legacy no-baseline entries conflict without changing the existing row', async t => {

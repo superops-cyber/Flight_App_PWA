@@ -73,8 +73,52 @@ with tempfile.TemporaryDirectory(prefix="flightapp-sync-browser-") as directory,
     assert page.evaluate("getOutboxItems()[0].revision") == "verified-current"
     assert page.evaluate("window.recoveryCalls") == [False, False, True]
     assert page.evaluate("_syncReadinessMessage_()").startswith("Authenticated live synchronization is enabled")
+    page.evaluate("""() => {
+      window.effectCalls=[];
+      window.__PWA_HTTP_TRANSPORT__=async (action,args) => {
+        window.effectCalls.push([action,args]);
+        if(action==='getFlightSyncReview') return [{operationId:'fixture-debrief-effect',
+          flightLegId:'ADS26-003-2',method:'recordDebriefLog',effects:{version:1,
+          items:[{key:'maintenance_discrepancies',status:'failed',detail:'Fixture audit missing'},
+            {key:'external_notifications',status:'review_required'}]}}];
+        if(action!=='reconcileFlightSyncEffects') throw Error('Must not replay a flight or notification');
+        return args[0].authorized ? {status:'completed',operationId:args[0].operationId}
+          : {status:'verified',operationId:args[0].operationId,evidence:'fixture-effect-evidence'};
+      };
+      window.flightAppConfirm=async()=>false;
+    }""")
+    queue_before = page.evaluate("JSON.stringify(getOutboxItems())")
+    page.locator("button[onclick='reconcileDeferredEffects()']").click()
+    assert page.evaluate("window.effectCalls") == []
+    page.evaluate("window.flightAppConfirm=async()=>true;reconcileDeferredEffects()")
+    assert page.evaluate("[...new Set(window.effectCalls.map(call=>call[0]))]") == [
+        "getFlightSyncReview", "reconcileFlightSyncEffects"]
+    authorized = page.evaluate("window.effectCalls.filter(call=>call[0]==='reconcileFlightSyncEffects')")
+    assert len(authorized) == 2 and authorized[1][1][0]["authorized"] is True
+    assert authorized[1][1][0]["evidence"] == "fixture-effect-evidence"
+    assert page.evaluate("JSON.stringify(getOutboxItems())") == queue_before
+    assert "maintenance_discrepancies: failed" in page.locator("#flight-sync-review").inner_text()
+    page.evaluate("""async () => {
+      setOutboxItems([]);
+      window.__PWA_OAUTH_ACTOR_KEY__=()=> 'fixture-actor';
+      window.fuelReplay=[];
+      window.__PWA_HTTP_TRANSPORT__=async(action,[op])=>{
+        if(action==='getFlightSyncReview') return [];
+        if(action!=='applyFlightSyncOperation'||op.method!=='logFuelChange') throw Error('Unexpected operation');
+        window.fuelReplay.push(op);
+        return {status:'persisted',operationId:op.id,flightLegId:'',revision:'fuel:'+op.id};
+      };
+      enqueueOutboxAction({method:'logFuelChange',args:['SBTEST',-25,'PT-TEST','Test Pilot']});
+      await processOutboxQueue();
+    }""")
+    assert page.evaluate("getOutboxItems().length") == 0
+    assert page.evaluate("window.fuelReplay.length") == 1
+    assert page.evaluate("window.fuelReplay[0].flightLegId") == ""
+    assert page.evaluate("window.fuelReplay[0].actorKey") == "fixture-actor"
     context.close()
     browser.close()
 
 print("PASS: real PWA exports matching canonical fingerprint and verifies a committed receipt without a write")
 print("PASS: targeted recovery requires explicit confirmation and advances the successor without replay")
+print("PASS: database effect reconciliation requires authorization and leaves the flight queue untouched")
+print("PASS: standalone fuel synchronizes through the real PWA queue without a flight baseline")

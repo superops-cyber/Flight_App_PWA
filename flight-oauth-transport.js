@@ -29,9 +29,9 @@
       }
     }
     async function call(action, args) {
-      const methods = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'applyFlightSyncOperation', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt'];
+      const methods = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'applyFlightSyncOperation', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt', 'reconcileFlightSyncEffects'];
       if (!methods.includes(action) || !Array.isArray(args)) throw error('Unsupported synchronization request.', 'request');
-      if (action === 'applyFlightSyncOperation' &&
+      if (['applyFlightSyncOperation', 'reconcileFlightSyncEffects'].includes(action) &&
           (!config.allowReplay || !readiness?.writesEnabled)) {
         throw error('Flight synchronization writes are disabled by the backend.', 'writes-disabled');
       }
@@ -81,7 +81,7 @@
           throw error('Backend returned an invalid readiness response.', 'api-response');
         }
         readiness = result;
-        state(result.writesEnabled ? 'Authenticated. Flight synchronization is enabled; downstream effects are recorded for review.'
+        state(result.writesEnabled ? 'Authenticated. Synchronization is enabled. Check database-effect outcomes; external notifications remain deferred.'
           : 'Authenticated read-only connection. Synchronization writes are disabled.');
         return result;
       } catch (failure) {

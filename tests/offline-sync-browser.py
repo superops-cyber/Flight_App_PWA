@@ -47,14 +47,18 @@ with sync_playwright() as pw:
     context.route("**/macros/s/**", lambda route: route.abort())
     context.route("**/__flight_sync_fixture__", endpoint)
     page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(URL, wait_until="domcontentloaded")
+    page.wait_for_function("typeof processOutboxQueue === 'function'")
+    page.evaluate("window.__PWA_PROBE_BACKEND__()")
     try:
         page.wait_for_function(
-            "document.getElementById('outbox-status')?.textContent.startsWith('Completed:')",
+            "document.getElementById('outbox-status')?.textContent.startsWith('Outbox synchronized;')",
             timeout=10000,
         )
     except Exception as error:
-        raise AssertionError(f"Requests: {actions[:20]}; status: {page.locator('#outbox-status').text_content()}") from error
+        raise AssertionError(f"Requests: {actions[:20]}; status: {page.locator('#outbox-status').text_content()}; errors: {errors}") from error
     page.get_by_text(f"{LEG} | {OPERATION_ID}: Duty records").wait_for()
     assert page.evaluate("JSON.parse(localStorage.getItem('mba_outbox_v1')).value") == []
     assert actions.count("applyFlightSyncOperation") == 1
