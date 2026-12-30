@@ -16,7 +16,7 @@ function client(type = 'STUDENT', copilot = 'Student') {
   const context = { console, structuredClone, Set, Date,
     document: { getElementById: id => inputs[id] || null },
     localStorage: { getItem: key => storage[key] ?? null, setItem: (key, value) => { storage[key] = value; } },
-    M: { toast() {} }, renderManifest() {}, renderAircraftDiagram() {}, updateWBUI() {},
+    M: { toast() {} }, renderManifest() {}, renderAircraftDiagram() {}, renderSeatToggles() {}, renderCargoPodDiagram() {}, updateWBUI() {},
     wbPersistCurrentState_() { storage.wb = JSON.stringify(context.wbData); },
     _flightRecoveryMessage_: message => messages.push(message), navigator: { onLine: true },
     _updateMissionReadyLockUI_() {},
@@ -43,7 +43,12 @@ function client(type = 'STUDENT', copilot = 'Student') {
     wbSeatStowArm_: () => 70, wbNormName_: value => String(value || '').trim(),
     wbNum_: (value, fallback) => Number.isFinite(Number(value)) ? Number(value) : fallback
   };
+  if (copilot) {
+    context.wbData.seats['LH Mid Seat'].passenger = null;
+    context.wbData.seats['Pilot Seat'].passenger = null;
+  }
   context.window = context;
+  context.persistWBState_ = context.wbPersistCurrentState_;
   vm.createContext(context);
   vm.runInContext(['flightCrewResolve', 'flightCrewIsName', 'flightCrewPassengers', 'flightCrewPOB',
     'wbEnsureCrew_', 'wbRebuildOccupantItems_', 'wbCrewWeightsValid_', 'wbBuildPaxForSync_',
@@ -102,6 +107,56 @@ test('qualified copilot defaults right; solo PIC does not convert a registered p
   assert.equal(solo.wbData.seats['Copilot Seat'].locked, false);
 });
 
+test('similarly named passengers remain distinct, with complete weight and POB accounting', () => {
+  const { context: c } = client();
+  c.wbEnsureCrew_();
+  c.currentBriefingMission.legs[0].pax.push({ name: 'PIC Junior', weight: 65 });
+  c.wbData.seats['LH Mid Seat'].passenger = { name: 'PIC Junior', weight: 65, actualWeight: 65, verified: true };
+  c.wbRebuildOccupantItems_();
+  assert.equal(c.flightCrewIsName(c.wbData.crew, 'PIC Junior'), false);
+  assert.equal(c.calculateWB().totalWeight, 1265);
+  assert.equal(c.flightCrewPOB(c.currentBriefingMission, c.currentBriefingMission.legs[0]), 6);
+  assert.ok(c.wbBuildPaxForSync_().some(person => person.name === 'PIC Junior'));
+});
+
+test('crew can occupy approved rear seats while retaining identity, CG, verified weights and restart seating', () => {
+  for (const type of ['STUDENT', 'PILOT']) {
+    const { context: c, storage } = client(type);
+    c.wbEnsureCrew_();
+    Object.values(c.wbData.seats).forEach(seat => { if (seat.passenger) seat.passenger.verified = true; });
+    c.wbData.seats['LH Mid Seat'].passenger = { name: 'Pax One', actualWeight: 60, weight: 60, verified: true };
+    c.wbRebuildOccupantItems_();
+    const before = c.calculateWB();
+    const oldArm = Object.values(c.wbData.seats).find(seat => seat.passenger?.name === 'Student').arm;
+    c.reassignPassenger('LH Mid Seat', 'Student');
+    assert.equal(c.wbData.seats['LH Mid Seat'].passenger.name, 'Student');
+    assert.equal(c.wbData.crew.pic, 'PIC');
+    assert.equal(c.wbData.crew.copilot, 'Student');
+    assert.equal(c.wbCrewWeightsValid_(), true);
+    const after = c.calculateWB();
+    assert.equal(after.totalWeight, before.totalWeight);
+    assert.equal(after.totalMoment - before.totalMoment, (68 - 60) * (60 - oldArm));
+    assert.ok(c.wbBuildPaxForSync_().every(person => person.name !== 'Student'));
+    c.wbData = JSON.parse(storage.wb);
+    c.wbEnsureCrew_();
+    assert.equal(c.wbData.seats['LH Mid Seat'].passenger.name, 'Student');
+    assert.equal(c.calculateWB().cg, after.cg);
+    c.wbData.seats['LH Mid Seat'].passenger.verified = false;
+    assert.equal(c.wbCrewWeightsValid_(), false);
+  }
+});
+
+test('TBD uses explicit provisional planning weight but cannot pass operational verification', () => {
+  const c = client('PILOT', '').context;
+  c.currentBriefingMission.pilot = 'TBD';
+  c.wbData.seats['Pilot Seat'].passenger = null;
+  c.wbEnsureCrew_();
+  assert.equal(c.wbData.crew.members[0].plannedWeight, 90);
+  assert.equal(c.wbData.crew.members[0].provisional, true);
+  c.wbData.seats['Pilot Seat'].passenger.verified = true;
+  assert.equal(c.wbCrewWeightsValid_(), false);
+});
+
 test('crew seat swap changes CG, not identity, weight, POB or installed seat accounting; restore preserves swap', () => {
   const { context: c, storage } = client();
   c.wbEnsureCrew_();
@@ -117,10 +172,9 @@ test('crew seat swap changes CG, not identity, weight, POB or installed seat acc
   assert.equal(c.wbData.seats['Pilot Seat'].passenger.name, 'PIC');
   assert.equal(c.calculateWB().cg, after.cg);
   assert.equal(c.flightCrewPOB(c.currentBriefingMission, c.currentBriefingMission.legs[0]), 5);
-  const beforeAttempt = JSON.stringify(c.wbData.seats);
-  c.reassignPassenger('Copilot Seat', 'PIC');
-  c.assignPassengerToSeat('Pilot Seat', 'Pax One');
-  assert.equal(JSON.stringify(c.wbData.seats), beforeAttempt);
+  c.reassignPassenger('LH Mid Seat', 'Student');
+  assert.equal(c.wbData.seats['LH Mid Seat'].passenger.name, 'Student');
+  assert.equal(c.wbData.crew.pic, 'PIC');
 });
 
 test('actual crew weight correction is verified, persisted and incorporated in gross weight without a second crew addition', () => {
@@ -128,7 +182,7 @@ test('actual crew weight correction is verified, persisted and incorporated in g
   c.wbEnsureCrew_();
   assert.equal(c.wbCrewWeightsValid_(), false);
   for (const [key, seat] of Object.entries(c.wbData.seats)) {
-    if (!seat.passenger || !seat.locked) continue;
+    if (!seat.passenger) continue;
     inputs['weight-input-' + key] = { value: seat.passenger.name === 'Student' ? '72' : '85' };
     c.verifyPassengerWeight(key);
   }
@@ -141,7 +195,6 @@ test('actual crew weight correction is verified, persisted and incorporated in g
 test('missing registered crew body weight remains explicit and unverified, not an average', () => {
   const c = client().context;
   c.appData.pilots[1].weight = null;
-  c.wbData.seats['LH Mid Seat'].passenger = null;
   c.wbEnsureCrew_();
   assert.equal(c.wbData.crew.members[1].plannedWeight, null);
   assert.equal(c.wbData.seats['Pilot Seat'].passenger.actualWeight, 0);

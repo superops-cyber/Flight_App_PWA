@@ -196,6 +196,10 @@ with tempfile.TemporaryDirectory(prefix="flightapp-workflow-") as profile, sync_
         page.evaluate("window.swapCrewSeats()")
         assert page.evaluate("window.wbData.seats['Pilot Seat'].passenger.name") == "Test Pilot"
         assert page.evaluate("wbBuildPaxForSync_().filter(p=>p.name==='Test Student').length") == 0
+        page.get_by_label("Move occupant to LH Mid Seat", exact=True).select_option("Test Student")
+        assert page.evaluate("window.wbData.seats['LH Mid Seat'].passenger.name") == "Test Student"
+        assert page.evaluate("window.wbData.crew.copilot") == "Test Student"
+        assert page.evaluate("wbCrewWeightsValid_()")
     page.evaluate("switchTab(4)")
     page.wait_for_function("currentTab===4 && window.performanceTab4?.calcReference?.perfRows?.length>0")
     print("PASS: identical W&B and backend/offline performance inputs and outputs, including humidity categories")
@@ -250,6 +254,7 @@ with tempfile.TemporaryDirectory(prefix="flightapp-workflow-") as profile, sync_
     assert page.evaluate("window.testGpsWatches") == 1
     if os.environ.get("FLIGHT_CREW_SCENARIO", "solo") != "solo":
         assert page.evaluate("readCachedWBPayload_('ADS26-011-1').seats['Pilot Seat'].passenger.name") == "Test Pilot"
+        assert page.evaluate("readCachedWBPayload_('ADS26-011-1').seats['LH Mid Seat'].passenger.name") == "Test Student"
     assert page.evaluate("localStorage.getItem('mba_outbox_v1')") == queue_at_refresh
     context.close()
     context = pw.chromium.launch_persistent_context(profile, channel="msedge", offline=True)
@@ -267,6 +272,7 @@ with tempfile.TemporaryDirectory(prefix="flightapp-workflow-") as profile, sync_
     assert page.evaluate("window.testGpsWatches") == 1
     if os.environ.get("FLIGHT_CREW_SCENARIO", "solo") != "solo":
         assert page.evaluate("readCachedWBPayload_('ADS26-011-1').seats['Pilot Seat'].passenger.name") == "Test Pilot"
+        assert page.evaluate("readCachedWBPayload_('ADS26-011-1').seats['LH Mid Seat'].passenger.name") == "Test Student"
     queue_after_navigation = json.loads(page.evaluate("localStorage.getItem('mba_outbox_v1')"))["value"]
     original_queue = json.loads(queue_at_refresh)["value"]
     assert queue_after_navigation[:len(original_queue)] == original_queue

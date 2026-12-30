@@ -561,33 +561,37 @@ function flightCrewResolve(mission) {
   const meta = source.meta || {};
   const saved = source.crew || {};
   const nameOf = value => String(value && typeof value === 'object' ? value.name || '' : value || '').trim();
-  const pic = nameOf(saved.pic || source.pilot || meta.pilot);
-  const copilot = nameOf(saved.copilot || source.copilot || meta.copilot);
-  const key = value => nameOf(value).toUpperCase();
+  const pic = nameOf(source.pilot || meta.pilot || saved.pic);
+  const copilot = nameOf(Object.hasOwn(source, 'copilot') ? source.copilot : Object.hasOwn(meta, 'copilot') ? meta.copilot : saved.copilot);
+  const key = value => nameOf(value).replace(/\s+/g, ' ').toUpperCase();
   if (pic && copilot && key(pic) === key(copilot)) throw new Error('PIC and copilot must be different people.');
   const data = typeof appData === 'object' && appData ? appData : window.appData;
   const members = [pic, copilot].filter(Boolean).map((name, index) => {
-    const registered = (data && data.pilots || []).find(person => key(person.name) === key(name));
+    const matches = (data && data.pilots || []).filter(person => key(person.name) === key(name));
+    if (matches.length > 1) throw new Error('Ambiguous registered crew identity: ' + name);
+    const registered = matches[0];
     const stored = (saved.members || []).find(person => key(person.name) === key(name));
     const person = registered || stored || {};
     const weight = Number(person.weight ?? person.Weight_KGS ?? person.plannedWeight);
     const personType = String(person.personType || person.PERSON_TYPE || '').trim().toUpperCase();
-    return { name, role: index ? 'COPILOT' : 'PIC', personType,
+    const provisional = ['TBD', 'PILOT TBD', 'UNASSIGNED'].includes(key(name));
+    return { name, role: index ? 'COPILOT' : 'PIC', personType, provisional,
       student: personType === 'STUDENT' || personType === 'ALUNO' || person.student === true,
-      plannedWeight: Number.isFinite(weight) && weight > 0 ? weight : null };
+      plannedWeight: provisional ? 90 : Number.isFinite(weight) && weight > 0 ? weight : null };
   });
-  return { version: 1, pic, copilot, members };
+  return { version: 2, pic, copilot, members };
 }
 
 function flightCrewIsName(crew, name) {
-  return (crew && crew.members || []).some(member => String(member.name).trim().toUpperCase() === String(name || '').trim().toUpperCase());
+  const key = value => String(value || '').trim().replace(/\s+/g, ' ').toUpperCase();
+  return (crew && crew.members || []).some(member => key(member.name) === key(name));
 }
 
 function flightCrewPassengers(mission, leg) {
   const crew = flightCrewResolve(mission);
   const seen = new Set();
   return (leg && leg.pax || []).filter(person => {
-    const name = String(person.name || '').trim().toUpperCase();
+    const name = String(person.name || '').trim().replace(/\s+/g, ' ').toUpperCase();
     if (!name || name === 'FREIGHT' || String(person.category || '').toUpperCase() === 'FREIGHT' ||
         flightCrewIsName(crew, person.name) || seen.has(name)) return false;
     seen.add(name);
@@ -631,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.30.1 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.30.2 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -2601,7 +2605,7 @@ window.submitBriefingLog = async function(missionId, opts) {
       activeMain: activeMain,
       oil: oilValue,
       volts: volts,
-      actualLoadJSON: JSON.stringify({ pilot: crew.pic, copilot: crew.copilot, crew: crew, tanks: tanks, tankKeys: Object.keys(tanks), activeMain: activeMain, ambosEnabled: !!window.briefAircraftSupportsAmbos_, fuelTotal: fuelTotal, oil: oilValue, legs: legsData, savedAt: new Date().toISOString() }),
+      actualLoadJSON: JSON.stringify({ pilot: crew.pic, copilot: crew.copilot, crew: crew, missionCreationId: window.currentBriefingMission.missionCreationId || '', tanks: tanks, tankKeys: Object.keys(tanks), activeMain: activeMain, ambosEnabled: !!window.briefAircraftSupportsAmbos_, fuelTotal: fuelTotal, oil: oilValue, legs: legsData, savedAt: new Date().toISOString() }),
       savedAt: new Date().toISOString(),
       userAgent: navigator.userAgent
     };
@@ -4486,6 +4490,9 @@ function wbBuildOfflinePayload_(flightId) {
   const aircraftReg = String(mission.acft || '').trim();
   const pilotName = String(mission.pilot || '').trim();
   const crew = flightCrewResolve(mission);
+  crew.members.forEach(member => {
+    if (member.provisional) member.plannedWeight = wbResolvePilotWeight_(member.name).weight;
+  });
   const aircraftObj = wbFindAircraft_(aircraftReg) || {};
   const wbTemplate = (function() {
     const target = String(aircraftReg || '').trim().toUpperCase();
@@ -5293,6 +5300,7 @@ window.drawCGGraph = function() {
  */
 window.updateWBUI = function() {
   wbRebuildOccupantItems_();
+  wbRenderSeatMoves_();
   const wb = window.calculateWB();
   if (window.performanceTab4 && window.performanceTab4.flightId === window.wbData.flightId &&
       Number(window.performanceTab4.weightKg) !== wb.totalWeight) {
@@ -5722,6 +5730,7 @@ window.renderManifest = function() {
     } else {
       controlsHTML = `<div style="display:flex; justify-content:flex-end;">${wbStatusCycleButtonHtml_(seatId, seat.status)}</div>`;
     }
+    controlsHTML += `<span id="wb-seat-move-${seatId}"></span>`;
     
     rows.push(`
       <div class="manifest-row">
@@ -6319,7 +6328,7 @@ window.reassignPassenger = function(targetSeatName, passengerName) {
   if (!sourceSeatName || sourceSeatName === targetSeatName) return;
   const targetSeat = window.wbData.seats[targetSeatName];
   const sourceSeat = window.wbData.seats[sourceSeatName];
-  if (!targetSeat || targetSeat.locked || sourceSeat.locked) return;
+  if (!targetSeat || targetSeat.status !== 'installed' || sourceSeat.status !== 'installed') return;
   
   // Swap passengers and weights
   const tempPassenger = targetSeat.passenger;
@@ -6376,7 +6385,7 @@ window.assignPassengerToSeat = function(seatName, passengerName) {
   if (!passengerName) return;
   
   const targetSeat = window.wbData.seats[seatName];
-  if (!targetSeat || targetSeat.locked || flightCrewIsName(window.wbData.crew, passengerName)) return;
+  if (!targetSeat || targetSeat.status !== 'installed' || targetSeat.passenger) return;
   
   // Find this passenger in any seat or in waiting list
   let sourceSeatName = null;
@@ -6878,10 +6887,11 @@ window.persistWBState_ = wbPersistCurrentState_;
 
 function wbRebuildOccupantItems_() {
   window.wbData.items = (window.wbData.items || []).filter(item => item.type !== 'passenger');
+  (window.wbData.crew?.members || []).forEach(member => { member.onboard = false; });
   Object.entries(window.wbData.seats || {}).forEach(([seatId, seat]) => {
     if (seat.status !== 'installed' || !seat.passenger) return;
     seat.occupiedWeight = Number(seat.passenger.actualWeight ?? seat.passenger.weight) || 0;
-    const member = window.wbData.crew?.members.find(person => person.name.toUpperCase() === seat.passenger.name.toUpperCase());
+    const member = window.wbData.crew?.members.find(person => flightCrewIsName({ members: [person] }, seat.passenger.name));
     if (member) {
       member.seatId = seatId;
       member.actualWeight = seat.occupiedWeight;
@@ -6897,34 +6907,47 @@ function wbRebuildOccupantItems_() {
 function wbEnsureCrew_() {
   const wb = window.wbData;
   const mission = window.currentBriefingMission || wb;
-  const crew = flightCrewResolve({ ...mission, crew: wb.crew || mission.crew });
+  const crew = flightCrewResolve(mission);
+  crew.members.forEach(member => {
+    if (member.provisional && typeof wbResolvePilotWeight_ === 'function') {
+      member.plannedWeight = wbResolvePilotWeight_(member.name).weight;
+    }
+  });
+  const same = (a, b) => String(a || '').trim().replace(/\s+/g, ' ').toUpperCase() === String(b || '').trim().replace(/\s+/g, ' ').toUpperCase();
+  if (wb.crew && (!same(wb.crew.pic, crew.pic) || !same(wb.crew.copilot, crew.copilot))) {
+    throw new Error('Saved W&B cannot change the assigned flight crew.');
+  }
   const seats = wb.seats || {};
   const front = Object.keys(seats).filter(key => ['pilot', 'copilot'].includes(String(seats[key].seatId || key).toLowerCase()) ||
     /^(Pilot|Copilot) Seat$/i.test(key)).sort((a, b) => /copilot/i.test(a + seats[a].seatId) - /copilot/i.test(b + seats[b].seatId));
   if (front.length < crew.members.length) throw new Error('Aircraft crew seats are unavailable.');
-  const saved = {};
+  const seen = new Set();
   Object.entries(seats).forEach(([key, seat]) => {
-    if (seat.passenger && flightCrewIsName(crew, seat.passenger.name)) {
-      saved[String(seat.passenger.name).trim().toUpperCase()] = { ...seat.passenger };
-      if (!front.slice(0, crew.members.length).includes(key)) seat.passenger = null;
-    }
+    seat.locked = key === front[0];
+    if (!seat.passenger) return;
+    const identity = String(seat.passenger.name || '').trim().replace(/\s+/g, ' ').toUpperCase();
+    if (seen.has(identity)) throw new Error('Duplicate identity in W&B seating.');
+    seen.add(identity);
   });
-  const preservesSeats = front.slice(0, crew.members.length).every(key => seats[key].passenger &&
-    flightCrewIsName(crew, seats[key].passenger.name)) &&
-    new Set(front.slice(0, crew.members.length).map(key => seats[key].passenger.name.toUpperCase())).size === crew.members.length;
   const defaultOrder = crew.copilot && crew.members[1].student ? [crew.members[1], crew.members[0]] : crew.members;
-  wb.waitingPassengers = (wb.waitingPassengers || []).filter(person => !flightCrewIsName(crew, person.name));
-  front.slice(0, crew.members.length).forEach((key, index) => {
-    const seat = seats[key];
-    const member = preservesSeats ? crew.members.find(person => person.name.toUpperCase() === seat.passenger.name.toUpperCase()) : defaultOrder[index];
-    if (seat.passenger && !flightCrewIsName(crew, seat.passenger.name)) wb.waitingPassengers.push(seat.passenger);
-    const occupant = saved[member.name.toUpperCase()] || { name: member.name,
-      plannedWeight: member.plannedWeight || 0, weight: member.plannedWeight || 0,
-      actualWeight: member.plannedWeight || 0, verified: false };
-    seat.passenger = { ...occupant, crewRole: member.role, personType: member.personType };
-    seat.status = 'installed';
-    seat.enabled = true;
-    seat.locked = true;
+  wb.waitingPassengers = wb.waitingPassengers || [];
+  defaultOrder.forEach((member, index) => {
+    let seat = Object.values(seats).find(candidate => candidate.passenger && same(candidate.passenger.name, member.name));
+    if (!seat) {
+      const waiting = wb.waitingPassengers.find(person => same(person.name, member.name));
+      if (waiting) return;
+      seat = seats[front[index]];
+      if (seat.passenger) {
+        seat = Object.values(seats).find(candidate => candidate.status === 'installed' && !candidate.passenger);
+        if (!seat) throw new Error('No installed aircraft seat is available for assigned crew.');
+      }
+      seat.passenger = { name: member.name, plannedWeight: member.plannedWeight || 0,
+        weight: member.plannedWeight || 0, actualWeight: member.plannedWeight || 0, verified: false };
+      seat.status = 'installed';
+      seat.enabled = true;
+    }
+    seat.passenger.crewRole = member.role;
+    seat.passenger.personType = member.personType;
   });
   wb.crew = crew;
   wb.pilot = crew.pic;
@@ -6934,15 +6957,47 @@ function wbEnsureCrew_() {
 
 function wbCrewWeightsValid_() {
   const wb = window.wbData;
-  return (wb.crew?.members || []).every(member => Object.values(wb.seats || {}).some(seat =>
-    seat.status === 'installed' && seat.passenger?.name.toUpperCase() === member.name.toUpperCase() &&
-    Number(seat.passenger.actualWeight ?? seat.passenger.weight) > 0 && seat.passenger.verified === true));
+  const occupants = Object.values(wb.seats || {}).filter(seat => seat.status === 'installed' && seat.passenger);
+  const keys = occupants.map(seat => String(seat.passenger.name || '').trim().replace(/\s+/g, ' ').toUpperCase());
+  return !!wb.crew?.members.length && !wb.crew.members.some(member => member.provisional) &&
+    new Set(keys).size === keys.length &&
+    wb.crew.members.every(member => occupants.filter(seat => flightCrewIsName({ members: [member] }, seat.passenger.name)).length === 1) &&
+    occupants.every(seat => Number.isFinite(Number(seat.passenger.actualWeight)) &&
+      Number(seat.passenger.actualWeight) > 0 && seat.passenger.verified === true);
+}
+
+function wbRenderSeatMoves_() {
+  const wb = window.wbData;
+  const candidates = [...Object.values(wb.seats || {}).filter(seat => seat.passenger).map(seat => seat.passenger),
+    ...(wb.waitingPassengers || [])];
+  Object.entries(wb.seats || {}).forEach(([key, seat]) => {
+    const host = document.getElementById('wb-seat-move-' + key);
+    if (!host || seat.status !== 'installed') return;
+    host.replaceChildren();
+    const select = document.createElement('select');
+    select.style.display = 'inline-block';
+    select.style.width = '140px';
+    select.setAttribute('aria-label', 'Move occupant to ' + key);
+    select.add(new Option('Move / swap occupant', ''));
+    candidates.forEach(person => {
+      if (seat.passenger?.name === person.name) return;
+      select.add(new Option(person.name + (flightCrewIsName(wb.crew, person.name) ? ' (crew)' : ''), person.name));
+    });
+    select.onchange = () => {
+      if (Object.values(wb.seats).some(source => source.passenger?.name === select.value)) {
+        window.reassignPassenger(key, select.value);
+      } else {
+        window.assignPassengerToSeat(key, select.value);
+      }
+    };
+    host.appendChild(select);
+  });
 }
 
 window.swapCrewSeats = function() {
   const wb = window.wbData;
   if (wb.crew?.members.length !== 2) return;
-  const front = Object.values(wb.seats).filter(seat => seat.locked && flightCrewIsName(wb.crew, seat.passenger?.name));
+  const front = Object.values(wb.seats).filter(seat => seat.status === 'installed' && flightCrewIsName(wb.crew, seat.passenger?.name));
   if (front.length !== 2) throw new Error('Both assigned crew seats must be occupied.');
   [front[0].passenger, front[1].passenger] = [front[1].passenger, front[0].passenger];
   wbRebuildOccupantItems_();

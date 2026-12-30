@@ -225,7 +225,8 @@ function server(dir, enableSync = false) {
     ['Backend_Pilot.js', ['submitBriefingToLog', 'saveWBToLog', '_saveWBToLog_', 'initializeWB', '_initializeWBFromSpreadsheet_']],
     ['Backend_API.js', ['doPost']], ['Backend_OfflinePackage.js', ['_offlinePackageTable_']],
     ['Backend_Utils.js', ['getRequiredSheet_', '_toolsLoadStaffRows_', '_toolsLoadStaffRowsFromSpreadsheet_', '_toolsStaffRecordFromRow_',
-      '_toolsHeaderIndexFromCandidates_', '_toolsNormHeader_', '_toolsTruthyFlag_', '_parseJsonLoose_']],
+      '_toolsHeaderIndexFromCandidates_', '_toolsNormHeader_', '_toolsTruthyFlag_', '_parseJsonLoose_',
+      '_flightCrewValidateBriefing_', '_flightCrewKey_', '_flightCrewSame_']],
     ['Backend_Other.js', ['_releaseBrakes_', '_recordAirborne_', '_recordLanded_', '_clearAutoLoggedLanded_',
       '_recordTouchAndGo_', '_saveTakeoffRollToLog_']]
   ]) {
