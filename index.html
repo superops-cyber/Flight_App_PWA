@@ -586,7 +586,7 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.18.1 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.29.1 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -671,6 +671,7 @@ body { background: #f4f7f9; margin: 0; padding: 0; }
       <button id="btn-sync-outbox" type="button" class="btn-flat" onclick="syncOutboxNow()" disabled>Sync queued</button>
       <button id="btn-retry-failed-outbox" type="button" class="btn-flat" onclick="retryFailedOutboxItems()" disabled>Retry failed</button>
       <button type="button" class="btn-flat" onclick="reconcileOutboxReceipts()">Verify committed receipts</button>
+      <button type="button" class="btn-flat" onclick="recoverLegacyBriefingReceipt()">Recover ADS26-003-2 briefing</button>
       <button type="button" class="btn-flat" onclick="exportSyncDiagnostics()">Export sync diagnostics</button>
     </div>
     <div id="flight-sync-review" role="status" style="margin:0 10px 10px;"></div>
@@ -26391,6 +26392,52 @@ function _rbcHandlePhotoFile(file) {
       return setOutboxItems(remaining);
     }
 
+    async function recoverLegacyBriefingReceipt() {
+      if (!window.__PWA_FLIGHT_SYNC_READY__ || outboxSyncInProgress) {
+        _flightRecoveryMessage_('Authenticate with development synchronization enabled before recovering this briefing.');
+        return;
+      }
+      outboxSyncInProgress = true;
+      updateOutboxButtonState();
+      try {
+        const items = getOutboxItems();
+        const matches = items.filter(item => item.id === 'outbox_e3dffe7a-a525-48bd-9c9c-f84a687cc6b5');
+        const item = matches[0];
+        if (matches.length !== 1 || item.method !== 'saveMissionToLog' || _flightSyncLegId_(item) !== 'ADS26-003-2' ||
+            !_outboxMissionHeads_(items).some(head => head.id === item.id)) {
+          throw new Error('The specified operation must be the unique first queued operation for its mission.');
+        }
+        const operation = { ...item, flightLegId: _flightSyncLegId_(item) };
+        const verified = await window.__PWA_HTTP_TRANSPORT__('recoverLegacyBriefingReceipt', [{ operation }]);
+        if (verified?.status !== 'verified' || verified.operationId !== item.id ||
+            verified.flightLegId !== operation.flightLegId || !verified.revision || !verified.evidence) {
+          throw new Error(verified?.error || 'Briefing evidence was not verified.');
+        }
+        const authorized = await window.flightAppConfirm(
+          'The server verified this briefing against its committed row and unique receipt. Acknowledge the existing receipt and advance later queued changes? No briefing will be replayed.',
+          { title: 'Authorize development briefing recovery' });
+        if (!authorized) return;
+        const result = await window.__PWA_HTTP_TRANSPORT__('recoverLegacyBriefingReceipt',
+          [{ operation, authorized: true, revision: verified.revision, evidence: verified.evidence }]);
+        if (result?.recovery !== 'verified-development-briefing' || !_acknowledgeOutboxItem_(item, result)) {
+          throw new Error(result?.error || 'Recovery acknowledgement could not be saved.');
+        }
+        _flightRecoveryMessage_('Existing briefing receipt acknowledged. Remaining operations are preserved for synchronization.');
+      } catch (error) {
+        console.warn('Targeted briefing recovery stopped:', error);
+        _flightRecoveryMessage_('Briefing recovery stopped; queue preserved: ' + error.message);
+      } finally {
+        outboxSyncInProgress = false;
+        updateOutboxButtonState();
+      }
+    }
+
+    function _syncReadinessMessage_() {
+      return window.__PWA_FLIGHT_SYNC_READY__
+        ? 'Authenticated live synchronization is enabled. Pending changes replay in mission order.'
+        : 'Synchronization is awaiting an authenticated, write-enabled connection. Pending changes remain on this device.';
+    }
+
     async function reconcileOutboxReceipts() {
       if (!window.__PWA_FLIGHT_SYNC_READ_READY__ || outboxSyncInProgress) {
         _flightRecoveryMessage_('Connect and authenticate before verifying synchronization receipts.');
@@ -26500,6 +26547,7 @@ function _rbcHandlePhotoFile(file) {
       processOutboxQueue();
     });
     window.addEventListener('pwa-flight-sync-state', updateOutboxButtonState);
+    window.addEventListener('pwa-flight-sync-state', _renderDownloadedPackageReadiness_);
     window.addEventListener('pwa-flight-sync-read-ready', function() {
       _captureFlightSyncBaselines_(window.currentBriefingMission);
     });
@@ -27523,7 +27571,7 @@ function _rbcHandlePhotoFile(file) {
         if (!result.pack) throw new Error(result.reason || 'No offline package is stored. Connect, authorize, and tap Refresh to download one.');
         show((downloaded ? 'Package downloaded and saved on this device. ' : 'Stored package loaded. ') +
           result.pack.missions.length + ' missions. ' +
-          (result.state === 'complete' ? 'Reference validation passed; pilot authorization and aircraft checks still apply. Live synchronization remains disabled.' : 'Package incomplete; operational progression remains blocked.') +
+          (result.state === 'complete' ? 'Reference validation passed; pilot authorization and aircraft checks still apply. ' + _syncReadinessMessage_() : 'Package incomplete; operational progression remains blocked.') +
           '\n' + [...new Set([...(result.errors || []), ...(result.missing || [])])].join('\n') +
           (integrityDiagnostics ? '\nExpected/received UTF-8 bytes: ' + integrityDiagnostics.expectedBytes + '/' +
             integrityDiagnostics.receivedBytes + '. Expected/received SHA-256: ' + integrityDiagnostics.expectedSha256 +
@@ -29943,7 +29991,7 @@ async function readOfflineMissionPackage_() {
         complete: 'Downloaded package validated'
       };
       const label = labels[result.state];
-      report.textContent = [label, result.pack && 'Pilot authorization, mission approval and aircraft checks apply. Synchronization writes are disabled; pending changes remain on this device.',
+      report.textContent = [label, result.pack && 'Pilot authorization, mission approval and aircraft checks apply. ' + _syncReadinessMessage_(),
         result.missing?.length && 'Missing or invalid: ' + result.missing.join(', '),
         result.reason, ...(result.errors || [])].filter(Boolean).join(' — ');
       if (!_offlinePackageSnapshot?.pack && _isMissionReadyForLock_()) return;

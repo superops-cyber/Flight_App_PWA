@@ -103,7 +103,7 @@ with tempfile.TemporaryDirectory(prefix="flightapp-workflow-") as profile, sync_
     page.locator("#row-ADS26-011").click()
     page.wait_for_function("!document.querySelector('#btnNext').disabled")
     assert "Ready to enter Briefing" in page.locator("#readiness-overall-label").text_content()
-    assert "Synchronization writes are disabled" in page.locator("#offline-package-report").text_content()
+    assert "Synchronization is awaiting an authenticated" in page.locator("#offline-package-report").text_content()
     page.evaluate("_tab1AircraftCheck.allowed = false; _updateMissionReadyLockUI_()")
     assert page.locator("#btnNext").is_disabled()
     assert "Briefing blocked:" in page.locator("#readiness-overall-label").text_content()

@@ -15,7 +15,7 @@ const functions = [
   '_packageMissionEntry_', '_packageLegData_', '_packageWbPayload_', '_packagePerformanceSetup_',
   '_isLegComplete_', '_reconcileScheduledMissionStatusFromLegs_',
   '_perfSurfaceNorm', '_perfResolveSurfaceValue_',
-  '_inspectOfflinePackage_', '_renderDownloadedPackageReadiness_', '_setReadinessDot_', '_recomputeOverallReadiness_',
+  '_inspectOfflinePackage_', '_renderDownloadedPackageReadiness_', '_syncReadinessMessage_', '_setReadinessDot_', '_recomputeOverallReadiness_',
   '_parseCoordinate', '_tab1AircraftAllowsProgress_', '_offlinePackageAircraft_', 'checkMissionLegality',
   'initiateBriefing', 'OLD_initiateBriefing'
 ];

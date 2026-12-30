@@ -48,7 +48,33 @@ with tempfile.TemporaryDirectory(prefix="flightapp-sync-browser-") as directory,
     page.locator("button[onclick='reconcileOutboxReceipts()']").click()
     page.wait_for_function("getOutboxItems().length === 0")
     assert page.evaluate("getCacheEnvelope(_flightSyncBaselineKey_('ADS26-001-1')).revision") == "committed-revision"
+    targeted = {**operation, "id": "outbox_e3dffe7a-a525-48bd-9c9c-f84a687cc6b5",
+                "flightLegId": "ADS26-003-2", "args": [{"flightLegId": "ADS26-003-2"}]}
+    page.evaluate("""item => {
+      setOutboxItems([item,{...item,id:'outbox_successor_12345678',status:'pending'}]);
+      window.__PWA_FLIGHT_SYNC_READY__=true;
+      window.recoveryCalls=[];
+      window.__PWA_HTTP_TRANSPORT__=async (action,[request]) => {
+        if(action!=='recoverLegacyBriefingReceipt') throw Error('Must not replay');
+        window.recoveryCalls.push(request.authorized===true);
+        return request.authorized ? {status:'persisted',operationId:request.operation.id,
+          flightLegId:request.operation.flightLegId,revision:'verified-current',
+          recovery:'verified-development-briefing'} : {status:'verified',
+          operationId:request.operation.id,flightLegId:request.operation.flightLegId,
+          revision:'verified-current',evidence:'fixture-evidence'};
+      };
+      window.flightAppConfirm=async()=>false;
+    }""", targeted)
+    page.evaluate("recoverLegacyBriefingReceipt()")
+    assert page.evaluate("getOutboxItems().length") == 2
+    assert page.evaluate("window.recoveryCalls") == [False]
+    page.evaluate("window.flightAppConfirm=async()=>true;recoverLegacyBriefingReceipt()")
+    assert page.evaluate("getOutboxItems().length") == 1
+    assert page.evaluate("getOutboxItems()[0].revision") == "verified-current"
+    assert page.evaluate("window.recoveryCalls") == [False, False, True]
+    assert page.evaluate("_syncReadinessMessage_()").startswith("Authenticated live synchronization is enabled")
     context.close()
     browser.close()
 
 print("PASS: real PWA exports matching canonical fingerprint and verifies a committed receipt without a write")
+print("PASS: targeted recovery requires explicit confirmation and advances the successor without replay")

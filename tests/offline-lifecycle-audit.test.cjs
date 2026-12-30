@@ -492,6 +492,61 @@ if (process.argv[2] === '--fixture-child') {
     return { dir, s, offline, connected };
   }
 
+  test('targeted development briefing recovery verifies fields and current revision without modifying receipts', t => {
+    const dir = fixture(t), s = server(dir, true);
+    const id = 'ADS26-003-2', creation = crypto.randomUUID();
+    const state = s.store.read();
+    state.dispatch = [state.dispatch[0], [id, 'ADS26-003', '', 'FIXTURE', 'Test Pilot', '', '', '', '',
+      JSON.stringify({ missionCreationId: creation }), '', 'APPROVED']];
+    s.store.write(state);
+    const payload = { ...first, flightLegId: id, actualLoadJSON: JSON.stringify({ tanks: { RM: 59, LM: 59 }, fuelTotal: 118 }) };
+    s.send('saveMissionToLog', [payload]);
+    const baseline = s.send('pwaOfflineSyncAPI', ['getFlightSyncBaseline', [id]]);
+    const op = { id: 'outbox_e3dffe7a-a525-48bd-9c9c-f84a687cc6b5', method: 'saveMissionToLog',
+      flightLegId: id, args: [payload], queuedAt: '2026-12-01T10:00:00Z', ...baseline };
+    const committed = s.send('pwaOfflineSyncAPI', ['applyFlightSyncOperation', [op]]);
+    assert.equal(committed.status, 'persisted');
+    const receiptState = s.store.read();
+    receiptState.review[1][3] = 'legacy-mismatch-fixture';
+    s.store.write(receiptState);
+    const before = s.store.read();
+    const recover = request => s.send('pwaOfflineSyncAPI', ['recoverLegacyBriefingReceipt', [request]]);
+    assert.equal(s.send('pwaOfflineSyncAPI', ['reconcileFlightSyncOperation', [op]]).status, 'conflict');
+    const verified = recover({ operation: op });
+    assert.equal(verified.status, 'verified', verified.error);
+    const confirmed = { operation: op, authorized: true, revision: verified.revision, evidence: verified.evidence };
+    assert.equal(recover(confirmed).status, 'persisted');
+    assert.deepEqual(s.store.read(), before);
+    for (const key of ['pilot', 'acft', 'from', 'to', 'fuelTotal', 'oil', 'volts', 'totalDist']) {
+      const changed = { ...payload, [key]: ['fuelTotal', 'oil', 'volts', 'totalDist'].includes(key) ? 999 : 'wrong' };
+      assert.equal(recover({ operation: { ...op, args: [changed] } }).status, 'conflict');
+    }
+    for (const changed of [
+      { ...op, actorKey: 'wrong' }, { ...op, missionCreationId: 'wrong' },
+      { ...op, id: crypto.randomUUID() }, { ...op, method: 'saveWBToLog' },
+      { ...op, args: [{ ...payload, startTach: 99 }] },
+      { ...op, args: [{ ...payload, actualLoadJSON: '{"tanks":{"LM":1}}' }] }
+    ]) assert.equal(recover({ operation: changed }).status, 'conflict');
+    assert.equal(recover({ ...confirmed, evidence: 'wrong' }).status, 'conflict');
+    const later = s.store.read();
+    later.log[1][8] = 999;
+    s.store.write(later);
+    assert.equal(recover(confirmed).status, 'conflict');
+    const current = recover({ operation: op });
+    assert.equal(current.status, 'verified');
+    assert.notEqual(current.revision, verified.revision);
+    const withoutReceipt = { ...later, review: [later.review[0]] };
+    s.store.write(withoutReceipt);
+    assert.equal(recover({ operation: op }).status, 'conflict');
+    s.store.write({ ...later, log: [later.log[0]] });
+    assert.equal(recover({ operation: op }).status, 'conflict');
+    later.review.push(later.review[1]);
+    s.store.write(later);
+    assert.equal(recover({ operation: op }).status, 'conflict');
+    s.properties.ENABLE_OFFLINE_FLIGHT_SYNC = '0';
+    assert.equal(recover({ operation: op }).status, 'conflict');
+  });
+
   test('canonical fingerprints ignore nested object order but preserve array order', t => {
     const { offline, s } = syncFixture(t);
     offline.baseline(s.send('pwaOfflineSyncAPI', ['getFlightSyncBaseline', [A]]));
