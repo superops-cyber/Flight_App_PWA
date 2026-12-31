@@ -57,6 +57,7 @@ function client(dir, options = {}) {
     crypto, navigator: { onLine: !!options.online },
     flightSyncCompleted: false, flightSyncRetryTimer: null, flightSyncRetryCount: 0,
     _refreshFlightSyncReview_() {},
+    processPendingFlightNotifications: async () => {},
     _restoringFlightDraft: false, _recoveredReleaseNeedsReview: '', _isLocalFlightTest_: () => false,
     _offlinePackageSnapshot: { state: 'absent' }, _tab1AircraftCheck: null, _packageLegData_: () => null,
     missionCacheKey: id => 'mission:' + id,
@@ -234,6 +235,7 @@ function server(dir, enableSync = false) {
     vm.runInContext(names.map(name => extract(source, name)).join('\n'), context);
   }
   vm.runInContext(fs.readFileSync(path.join(backend, 'Backend_OfflineSync.js'), 'utf8'), context);
+  vm.runInContext(fs.readFileSync(path.join(backend, 'Backend_OfflineNotifications.js'), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(backend, 'Backend_OfflineSyncAPI.js'), 'utf8'), context);
   if (enableSync) vm.runInContext(extract(fs.readFileSync(path.join(backend, 'Backend_Sync.js'), 'utf8'),
     '_syncDispatchMissionStatusForFlightLeg_'), context);
@@ -259,6 +261,23 @@ function fixture(t) {
 }
 
 if (process.argv[2] !== '--fixture-child') {
+test('notification endpoints require authenticated enabled synchronization on both transports', t => {
+  const s = server(fixture(t));
+  for (const action of ['deliverFlightNotification', 'resolveFlightNotification']) {
+    assert.throws(() => s.send('pwaOfflineSyncAPI', [action, [{}]]), /disabled/);
+    assert.match(s.post(action, [{}]).error, /disabled/);
+  }
+  s.properties.ENABLE_OFFLINE_FLIGHT_SYNC = '1';
+  assert.equal(s.send('pwaOfflineSyncAPI', ['deliverFlightNotification', [{}]]).status, 'disabled');
+  assert.equal(s.post('deliverFlightNotification', [{}]).data.status, 'disabled');
+  assert.equal(s.send('pwaOfflineSyncAPI', ['resolveFlightNotification', [{}]]).status, 'rejected');
+  assert.equal(s.post('resolveFlightNotification', [{}]).data.status, 'rejected');
+  assert.match(s.post('deliverFlightNotification', []).error, /argument count/);
+  s.actAs('');
+  assert.throws(() => s.send('pwaOfflineSyncAPI', ['deliverFlightNotification', [{}]]), /authenticated/);
+  assert.match(s.post('resolveFlightNotification', [{}]).error, /authenticated/);
+});
+
 test('Execution API synchronization handshake and baseline are authorized read-only with writes disabled', t => {
   const s = server(fixture(t));
   s.send('saveMissionToLog', [first]);

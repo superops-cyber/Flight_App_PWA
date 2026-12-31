@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.30.2 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.1 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -723,6 +723,7 @@ function flightCrewPOB(mission, leg) {
       <button type="button" class="btn-flat" onclick="recoverLegacyBriefingReceipt()">Recover ADS26-003-2 briefing</button>
       <button type="button" class="btn-flat" onclick="exportSyncDiagnostics()">Export sync diagnostics</button>
       <button type="button" class="btn-flat" onclick="reconcileDeferredEffects()">Reconcile database effects</button>
+      <button type="button" class="btn-flat" onclick="processPendingFlightNotifications()">Check notification delivery</button>
     </div>
     <div id="flight-sync-review" role="status" style="margin:0 10px 10px;"></div>
 
@@ -11063,7 +11064,8 @@ window.tab3ClearForNextLeg = function() {
     if (!msg) { if (window.M) M.toast({ html: 'No dispatch message to send', classes: 'orange' }); return; }
     if (window.runOrQueueServerAction && window.releaseTab5State.flightLegId) {
       window.runOrQueueServerAction({ method: 'sendDispatchEmail', flightLegId: window.releaseTab5State.flightLegId,
-        args: [{ subject: 'Dispatch Release', message: msg.full }], label: 'Dispatch email review' });
+        args: [{ emails: ['acompanhamento@asasdesocorro.org.br', 'supervisor.voo@asasdesocorro.org.br'],
+          subject: 'Dispatch Release', message: msg.full }], label: 'Dispatch email' });
       if (!_releaseDispatchOnline_()) _releaseCopyCompactMessage_();
       return;
     }
@@ -14921,7 +14923,8 @@ window.tab3ClearForNextLeg = function() {
       route: '',
       sender: 'AutoLog',
       direction: 'INBOUND',
-      text: text
+      text: text,
+      eventAt: dt.toISOString()
     };
 
     if (typeof window.runOrQueueServerAction === 'function') {
@@ -26371,24 +26374,106 @@ function _rbcHandlePhotoFile(file) {
       }
     }
 
+    let flightNotificationsInProgress = false;
+
     async function _refreshFlightSyncReview_() {
       const panel = document.getElementById('flight-sync-review');
       if (!panel || !window.__PWA_FLIGHT_SYNC_READY__) return;
       try {
         const review = await window.__PWA_HTTP_TRANSPORT__('getFlightSyncReview', []);
         panel.textContent = '';
-        const heading = document.createElement('strong');
-        heading.textContent = 'Database effect reconciliation (notifications remain deferred)';
-        panel.appendChild(heading);
+        const sections = {};
+        for (const [key, title] of [
+          ['database', 'Database effects'], ['current', 'New notification delivery'],
+          ['historical', 'Historical or expired notifications — review only']
+        ]) {
+          const section = document.createElement('section');
+          const heading = document.createElement('strong');
+          heading.textContent = title;
+          section.appendChild(heading);
+          panel.appendChild(section);
+          sections[key] = section;
+        }
         for (const entry of review) {
-          const row = document.createElement('div');
-          const effects = Array.isArray(entry.effects) ? entry.effects.map(label => label + ': pending verification')
-            : entry.effects.items.map(effect => effect.key + ': ' + effect.status + (effect.detail ? ' (' + effect.detail + ')' : ''));
-          row.textContent = `${entry.flightLegId || 'Standalone fuel'} | ${entry.operationId}: ${effects.join(', ')}`;
-          panel.appendChild(row);
+          for (const effect of entry.effects?.items || []) {
+            const isNotification = effect.key.startsWith('notification_');
+            const historical = effect.key === 'external_notifications' || isNotification && effect.status === 'review_required';
+            const row = document.createElement('div');
+            const status = effect.status === 'accepted' ? 'accepted by service (delivery not confirmed)' : effect.status;
+            row.textContent = `${entry.flightLegId || 'Standalone fuel'} | ${entry.operationId} | ${entry.method} | ` +
+              `${effect.key}: ${status}${effect.eventAt ? ' | event UTC: ' + effect.eventAt : ''}` +
+              `${effect.attemptedAt ? ' | attempt UTC: ' + effect.attemptedAt : ''}` +
+              `${effect.detail ? ' (' + effect.detail + ')' : ''}`;
+            sections[historical ? 'historical' : isNotification ? 'current' : 'database'].appendChild(row);
+            if (!effect.key.startsWith('notification_') || !['sending', 'uncertain', 'failed'].includes(effect.status)) continue;
+            const label = document.createElement('span');
+            label.textContent = ' Verify this delivery with the recipient or service before resolving: ';
+            row.appendChild(label);
+            for (const [resolution, text] of [
+              ['confirmed_delivered', 'Verified delivered'],
+              ['confirmed_not_delivered', 'Verified not delivered — retry']
+            ]) {
+              const button = document.createElement('button');
+              button.type = 'button';
+              button.textContent = text;
+              button.addEventListener('click', () => resolveFlightNotification_(entry, effect, resolution));
+              row.appendChild(button);
+            }
+          }
         }
       } catch (error) {
         panel.textContent = 'Could not load deferred effects: ' + error.message;
+      }
+    }
+
+    async function resolveFlightNotification_(entry, effect, resolution) {
+      const message = resolution === 'confirmed_delivered'
+        ? 'Have you independently verified that this exact notification was delivered? This only records the outcome.'
+        : 'Have you independently verified that this exact attempt was NOT delivered? Retrying an uncertain delivery can create a duplicate.';
+      if (!await window.flightAppConfirm(message, { title: 'Verify notification outcome' })) return;
+      try {
+        const result = await window.__PWA_HTTP_TRANSPORT__('resolveFlightNotification', [{
+          operationId: entry.operationId, key: effect.key, attemptId: effect.attemptId,
+          resolution, authorized: true
+        }]);
+        if (!['delivered', 'pending'].includes(result?.status)) {
+          _flightRecoveryMessage_('Notification not resolved: ' + (result?.error || result?.status || 'invalid response'));
+        } else if (result.status === 'pending') {
+          await processPendingFlightNotifications();
+        }
+      } catch (error) {
+        _flightRecoveryMessage_('Notification resolution was not confirmed: ' + error.message);
+      } finally {
+        await _refreshFlightSyncReview_();
+      }
+    }
+
+    async function processPendingFlightNotifications() {
+      if (!window.__PWA_FLIGHT_SYNC_READY__ || flightNotificationsInProgress) return;
+      flightNotificationsInProgress = true;
+      try {
+        const entries = await window.__PWA_HTTP_TRANSPORT__('getFlightSyncReview', []);
+        for (const entry of entries) {
+          for (const effect of entry.effects?.items || []) {
+            if (!effect.key.startsWith('notification_') || effect.status !== 'pending') continue;
+            const result = await window.__PWA_HTTP_TRANSPORT__('deliverFlightNotification', [{
+              operationId: entry.operationId, key: effect.key
+            }]);
+            if (['disabled', 'retry'].includes(result?.status)) return;
+            if (result?.status === 'review_required' && result.error) {
+              _flightRecoveryMessage_('Notification needs review: ' + result.error);
+            }
+            if (!['accepted', 'delivered', 'uncertain', 'failed', 'review_required', 'sending'].includes(result?.status)) {
+              throw new Error(result?.error || 'Invalid notification delivery response.');
+            }
+          }
+        }
+      } catch (error) {
+        console.warn('Notification delivery stopped:', error);
+        _flightRecoveryMessage_('Notification delivery was not confirmed. Check notification status before retrying: ' + error.message);
+      } finally {
+        flightNotificationsInProgress = false;
+        await _refreshFlightSyncReview_();
       }
     }
 
@@ -26815,6 +26900,7 @@ function _rbcHandlePhotoFile(file) {
         updateOutboxButtonState();
         if (committed) _refreshFlightSyncReview_();
         if (typeof _refreshAircraftAfterSync_ === 'function') await _refreshAircraftAfterSync_();
+        await processPendingFlightNotifications();
       }
     }
 

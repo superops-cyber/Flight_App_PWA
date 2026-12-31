@@ -98,6 +98,27 @@ test('authenticated readiness permits replay only when backend writes are enable
   await assert.rejects(f.transport.call('applyFlightSyncOperation', [{}]), error => error.kind === 'writes-disabled');
 });
 
+test('notification delivery and resolution use the authenticated write gate', async () => {
+  const f = fixture();
+  f.grant(); await flush();
+  for (const action of ['deliverFlightNotification', 'resolveFlightNotification']) {
+    await assert.rejects(f.transport.call(action, [{}]), /writes are disabled/);
+  }
+  assert.equal(f.requests.length, 1);
+  f.respond({ status: 200, payload: { done: true, response: {
+    result: { authenticated: true, protocol: 1, actorKey: 'actor-fixture',
+      writesEnabled: true, notificationsEnabled: true }
+  } } });
+  f.grant(); await flush();
+  assert.match(f.states.at(-1).message, /notification delivery.*enabled/i);
+  for (const action of ['deliverFlightNotification', 'resolveFlightNotification']) {
+    const request = { operationId: 'fixture', key: 'notification_dispatch_email' };
+    f.respond({ status: 200, payload: { done: true, response: { result: { status: 'accepted' } } } });
+    assert.equal((await f.transport.call(action, [request])).status, 'accepted');
+    assert.deepEqual(JSON.parse(f.requests.at(-1).options.body).parameters, [action, [request]]);
+  }
+});
+
 test('mission packages use the same authenticated read-only Execution API transport and pause on failure', async () => {
   const f = fixture();
   await assert.rejects(f.transport.call('exportOfflineMissionPackage', [7]), error => error.authRequired);
