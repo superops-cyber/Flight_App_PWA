@@ -32,7 +32,7 @@ test('shell installation does not force activation or remove flight data', async
 
 test('frontend explicitly identifies its build and offers non-reloading update check', () => {
   const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
-  assert.match(html, /Application: flightdeck-2026\.12\.31\.1/);
+  assert.match(html, /Application: flightdeck-2026\.12\.31\.2/);
   assert.match(html, /CHECK APP UPDATE/);
   const fn = html.slice(html.indexOf('async function checkOfflineShellUpdate_()'), html.indexOf('function _flightRecoveryMessage_'));
   assert.match(fn, /registration\.update\(\)/);

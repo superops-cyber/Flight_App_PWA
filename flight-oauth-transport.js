@@ -58,13 +58,13 @@
             detail?.['@type'] === 'type.googleapis.com/google.apps.script.v1.ExecutionError');
           throw error(payload?.error?.message || 'Execution API request failed.',
             execution || response.ok ? 'apps-script-execution' : response.status === 403 ? 'api-authorization' : 'api-http',
-            { httpStatus: response.status, backendRejected: response.ok });
+            { httpStatus: response.status, backendRejected: Boolean(execution || response.ok) });
         }
         if (payload?.done !== true || !Object.prototype.hasOwnProperty.call(payload.response || {}, 'result')) {
           throw error('Execution API did not return a completed result.', 'api-response', { httpStatus: response.status });
         }
       } catch (failure) {
-        if (attempt === generation) pause('Connection failed: ' + failure.message);
+        if (attempt === generation && !failure.backendRejected) pause('Connection failed: ' + failure.message);
         throw failure;
       }
       if (attempt !== generation || !online() || !token || now() >= expiresAt) {

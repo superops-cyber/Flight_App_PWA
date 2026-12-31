@@ -225,7 +225,7 @@ test('aircraft refresh failures retain the persistent obligation; success preser
 });
 
 test('an unresolved authoritative refresh blocks new preflight, not restoration of an active flight', () => {
-  const c = { activeMission: 'TEST-1', currentTab: 1, _tab1AircraftCheck: null,
+  const c = { activeMission: 'TEST-1', currentTab: 1, _tab1AircraftCheck: null, _offlinePackageSnapshot: null,
     cacheGet: () => ['committed-op'], _isMissionReadyForLock_: () => true,
     _tab1AircraftAllowsProgress_: () => true };
   vm.createContext(c);

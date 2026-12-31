@@ -2,6 +2,7 @@
 preservation and reused-ID cache replacement, using real exporter fixtures and the actual UI."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -9,7 +10,7 @@ import tempfile
 from playwright.sync_api import sync_playwright
 
 
-backend = Path(__file__).resolve().parents[2] / "Flight_App_Offline_Integration"
+backend = Path(os.environ.get("FLIGHT_APP_BACKEND", Path(__file__).resolve().parents[2] / "Flight_App_Offline_Integration"))
 script = r"""
 const fs=require('fs'),path=require('path');
 const file=path.join(process.cwd(),'scripts','test-offline-package.js');

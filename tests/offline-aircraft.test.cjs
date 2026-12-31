@@ -8,7 +8,7 @@ const vm = require('node:vm');
 const root = path.join(__dirname, '..');
 const html = readFileSync(path.join(root, 'index.html'), 'utf8');
 const functions = [
-  'cacheGet', '_isMissionReadyForLock_', '_missionProgressBlock_', '_updateMissionReadyLockUI_', 'fetchMissionDetails',
+  'cacheGet', '_isMissionReadyForLock_', '_missionProgressBlock_', '_updateMissionReadyLockUI_', 'tab1GuardedAction_', 'fetchMissionDetails',
   '_tab1MissionForAccept_', 'tab1AcceptMissionThenAdvance', '_offfltNormalizeReg_',
   'switchTab', 'nextTab', 'updateFooterButton', 'readOfflineMissionPackage_',
   '_verifyOfflineMissionPackage_', '_loadOfflinePackageReadiness_', 'readVerifiedOfflineMissionPackage_',
@@ -70,7 +70,7 @@ function harness({ saved, mission, aircraft, liveAircraft, beforeRead, ready = t
     },
     missionCacheKey: id => 'mission:' + id, isServerAvailable: () => false,
     getOutboxItems: () => JSON.parse(storage.mba_outbox_v1).value,
-    _buildLessonContextFromMission_: () => null, renderLessonLinkBar_: () => {},
+    _buildLessonContextFromMission_: () => null, renderLessonLinkBar_: () => {}, updateOfflineFlightButtonState: () => {},
     renderTab1MissionCommunication_: () => {},
     localStorage: {
       getItem: key => storage[key] ?? null,
@@ -296,6 +296,18 @@ function completeFixture() {
   }
   return pkg;
 }
+
+test('independent tools remain accessible without mission readiness', () => {
+  const h = harness({ ready: false });
+  const actions = ['openNewFlightApp', 'openOfflineFlightModal', 'openFuelModal', 'openPaxModal',
+    'openWaypointModal', 'openRunwaySurveyTool', 'openWaterRunwaySurveyTool', 'openTab1Inclinometer'];
+  const called = [];
+  for (const action of actions) h.context.window[action] = () => called.push(action);
+  for (const action of actions) h.context.tab1GuardedAction_(action);
+  assert.deepEqual(called, actions);
+  h.context.tab1GuardedAction_('notAnAction');
+  assert.deepEqual(called, actions);
+});
 
 test('one shared load classifies four package states; legacy packages without pilot authorization stay blocked', async () => {
   const incomplete = completeFixture();

@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.1 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.2 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -4268,6 +4268,9 @@ function wbFindCachedEnvelopeForAircraft_(aircraftReg) {
 
   const target = String(aircraftReg || '').trim().toUpperCase();
   if (!target) return [];
+  const refs = _offlinePackageSnapshot?.referenceReady && _offlinePackageSnapshot.pack.references;
+  const type = String(refs?.aircraftRecords?.[target]?.AIRCRAFT_TYPE || '').trim().toUpperCase();
+  if (type && refs.envelopes?.[type]) return wbNormalizeEnvelope_(refs.envelopes[type]);
   const packageEntry = _packageMissionEntry_(activeMission);
   if (_offlinePackageSnapshot?.state === 'complete' &&
       _offfltNormalizeReg_(packageEntry?.detail?.acft) === _offfltNormalizeReg_(target)) {
@@ -4515,6 +4518,10 @@ function wbBuildOfflinePayload_(flightId) {
     } catch (e) {}
     return null;
   })();
+
+  if (!wbTemplate && _offlinePackageSnapshot?.referenceReady && !_packageLegData_(flightId)) {
+    return null;
+  }
 
   const emptyArm = wbNum_(wbTemplate && wbTemplate.airframeData && wbTemplate.airframeData.Empty_Arm, wbNum_(aircraftObj.emptyArm, 47));
   const mtow = wbNum_(wbTemplate && wbTemplate.airframeData && wbTemplate.airframeData.MTOW, wbNum_(aircraftObj.mtow, 1600));
@@ -7067,7 +7074,10 @@ window.setupWB = async function(flightId) {
         return;
       }
       if (typeof window.flightAppAlert === 'function') {
-        window.flightAppAlert('No real CG envelope is cached for this aircraft. Connect online and open W&B once before attempting this offline flight.', { title: 'Weight & Balance' });
+        const message = wbFindCachedEnvelopeForAircraft_(window.currentBriefingMission?.acft).length >= 3
+          ? 'No verified W&B configuration is cached for this flight. Connect online and open W&B before proceeding.'
+          : 'No real CG envelope is cached for this aircraft. Connect online and open W&B once before attempting this offline flight.';
+        window.flightAppAlert(message, { title: 'Weight & Balance' });
       } else if (window.M) {
         M.toast({ html: 'No real envelope cached for aircraft', classes: 'red' });
       }
@@ -25018,6 +25028,11 @@ function _rbcHandlePhotoFile(file) {
           <option value="" disabled selected>Select Pilot</option>
         </select>
       </div>
+      <div class="input-field col s12">
+        <select id="offflt_copilot" class="browser-default" style="border:1px solid #ddd; padding:5px;">
+          <option value="">No copilot / instructor / student</option>
+        </select>
+      </div>
 
       <div class="input-field col s6">
         <input id="offflt_from" type="text" list="offflt-airports-list" placeholder="SBRB">
@@ -27116,11 +27131,11 @@ function _rbcHandlePhotoFile(file) {
     function updateOfflineFlightButtonState() {
       const btn = document.getElementById('btn-offline-flight');
       if (!btn) return;
-      const hasEnvelope = getCachedEnvelopeCount() > 0;
+      const hasEnvelope = getCachedEnvelopeCount() > 0 || !!_offlinePackageSnapshot?.referenceReady;
       btn.style.border = hasEnvelope ? '2px solid #2e7d32' : '2px solid #c62828';
       btn.style.boxShadow = hasEnvelope ? '0 0 0 2px rgba(46,125,50,0.15)' : '0 0 0 2px rgba(198,40,40,0.12)';
       btn.title = hasEnvelope
-        ? 'Offline flight ready: CG envelope cache present'
+        ? 'CG envelope cache available; flight checks still apply'
         : 'Offline flight blocked: no CG envelope cache available yet';
     }
 
@@ -27135,6 +27150,13 @@ function _rbcHandlePhotoFile(file) {
 
     function _missionProgressBlock_() {
       if (!activeMission) return 'Select a mission first.';
+      const pack = _offlinePackageSnapshot?.pack;
+      if (_offlinePackageSnapshot?.referenceReady && Array.isArray(pack?.missions) &&
+          !pack.missions.length && pack.dispatchInventoryAuthoritative !== false &&
+          Array.isArray(pack.dispatchMissionIds) && !/^OFL\d+-/i.test(String(activeMission)) &&
+          !pack.dispatchMissionIds.includes(String(activeMission))) {
+        return 'This scheduled mission is no longer present in Dispatch. Review it before proceeding.';
+      }
       if (currentTab <= 2 && (cacheGet('mba_aircraft_refresh_required_v1') || []).length) {
         return 'A synchronized flight requires an authoritative aircraft refresh before starting another flight. Connect, authenticate and select Refresh.';
       }
@@ -27157,17 +27179,11 @@ function _rbcHandlePhotoFile(file) {
 
     function _updateMissionReadyLockUI_() {
       const ready = _isMissionReadyForLock_();
-      const actionButtons = document.querySelectorAll('#tab1 .action-grid .action-btn');
-      actionButtons.forEach(function(btn) {
-        if (!btn || btn.id === 'btn-acft-docs') return; // manuals always accessible
-        btn.classList.toggle('readiness-locked', !ready);
-        btn.title = ready ? 'Mission ready' : 'Offline pack not ready. Press DOWNLOAD and wait for Mission Ready.';
-      });
-
       const progressBlock = _missionProgressBlock_();
       const readinessLabel = document.getElementById('readiness-overall-label');
       if (readinessLabel && ready) {
-        readinessLabel.textContent = !activeMission ? 'Package ready — select a mission'
+        readinessLabel.textContent = !activeMission ? (_offlinePackageSnapshot?.referenceReady && !_offlinePackageSnapshot.pack.missions.length
+          ? 'Reference data ready — no scheduled missions in the download window' : 'Package ready — select a mission')
           : progressBlock ? 'Briefing blocked: ' + progressBlock : 'Ready to enter Briefing';
         readinessLabel.style.color = activeMission && progressBlock ? '#b71c1c' : '#2e7d32';
       }
@@ -27213,10 +27229,6 @@ function _rbcHandlePhotoFile(file) {
     }
 
     function tab1GuardedAction_(actionName) {
-      if (!_isMissionReadyForLock_()) {
-        if (window.M) M.toast({ html: 'Offline pack not ready. Press DOWNLOAD and wait for MISSION READY.', classes: 'orange', displayLength: 3500 });
-        return;
-      }
       const fn = window[String(actionName || '').trim()];
       if (typeof fn === 'function') fn();
     }
@@ -27245,7 +27257,8 @@ function _rbcHandlePhotoFile(file) {
         if (label) { label.textContent = 'Building Bush Pack'; label.style.color = '#1565c0'; }
       } else if (allOk) {
         if (icon) {
-          icon.textContent = 'MISSION READY';
+          icon.textContent = _offlinePackageSnapshot?.referenceReady && !_offlinePackageSnapshot.pack.missions.length
+            ? 'REFERENCE READY' : 'MISSION READY';
           icon.style.color = '#ffffff';
           icon.style.background = '#2e7d32';
           icon.style.borderColor = '#1b5e20';
@@ -27788,6 +27801,7 @@ function _rbcHandlePhotoFile(file) {
         preservedOperationalRecords: [], retainedMissions: [], restoredMissions: [],
         clearedSelections: [], unreadableQueue: false };
       const plan = { summary, changes: [], recoveries: [], deleteRecoveries: [] };
+      if (!pack.missions.length) return { ...result, refreshPlan: plan };
       const state = {};
       for (const key of Object.keys(localStorage)) state[key] = localStorage.getItem(key);
       const desired = { ...state };
@@ -27982,14 +27996,14 @@ function _rbcHandlePhotoFile(file) {
           (reconciliation?.preservedOperationalRecords.length ? '\nIndependent operational records preserved separately; preliminary flight data deleted: ' +
             reconciliation.preservedOperationalRecords.join(', ') + '.' : '') +
           (reconciliation?.unreadableQueue ? '\nThe previous pending queue was unreadable. Its exact bytes were retained in IndexedDB recovery storage for review; no operations were replayed.' : ''));
-        if (downloaded && result.state === 'complete' && aircraftRefreshIds.length) {
+        if (downloaded && (result.referenceReady || result.state === 'complete') && aircraftRefreshIds.length) {
           const latest = cacheGet('mba_aircraft_refresh_required_v1') || [];
           if (!cacheSet('mba_aircraft_refresh_required_v1', latest.filter(id => !aircraftRefreshIds.includes(id)))) {
             throw new Error('Aircraft was downloaded, but the local refresh obligation could not be updated.');
           }
           _updateMissionReadyLockUI_();
         }
-        return downloaded && result.state === 'complete';
+        return downloaded && (result.referenceReady || result.state === 'complete');
       } catch (error) {
         console.warn('OAuth package refresh failed:', error);
         show((downloaded || error.packageSaved ? 'Package saved, but dashboard refresh failed: ' : 'Refresh failed; any previous package is preserved: ') +
@@ -28764,6 +28778,9 @@ function _rbcHandlePhotoFile(file) {
       try {
         const reg = String(acftReg || '').trim().toUpperCase();
         if (!reg) return false;
+        const refs = _offlinePackageSnapshot?.referenceReady && _offlinePackageSnapshot.pack.references;
+        const type = String(refs?.aircraftRecords?.[reg]?.AIRCRAFT_TYPE || '').trim().toUpperCase();
+        if (type && _cacheHasValidEnvelopePayload_({ envelopeData: refs.envelopes?.[type] })) return true;
 
         const hasValidPoints = function(points) {
           const arr = Array.isArray(points) ? points : [];
@@ -28973,6 +28990,7 @@ function _rbcHandlePhotoFile(file) {
       const timeEl = document.getElementById('offflt_time');
       const acftEl = document.getElementById('offflt_acft');
       const pilotEl = document.getElementById('offflt_pilot');
+      const copilotEl = document.getElementById('offflt_copilot');
       const fromEl = document.getElementById('offflt_from');
       const toEl = document.getElementById('offflt_to');
       const ackLic = document.getElementById('offflt_ack_license');
@@ -29003,6 +29021,10 @@ function _rbcHandlePhotoFile(file) {
         pilotEl.innerHTML = '<option value="" disabled selected>Select Pilot</option>' +
           '<option value="PILOT TBD">PILOT TBD (Pending Only)</option>' +
           pilotList.map(p => `<option value="${String(p.name || '')}">${String(p.name || '')}</option>`).join('');
+        if (copilotEl) {
+          copilotEl.innerHTML = '<option value="">No copilot / instructor / student</option>' +
+            pilotList.map(p => `<option value="${String(p.name || '')}">${String(p.name || '')}</option>`).join('');
+        }
       }
 
       if (airportsDl) {
@@ -29106,6 +29128,7 @@ function _rbcHandlePhotoFile(file) {
       const missionTime = String(document.getElementById('offflt_time')?.value || '08:00').trim() || '08:00';
       const acft = String(document.getElementById('offflt_acft')?.value || '').trim();
       const pilot = String(document.getElementById('offflt_pilot')?.value || '').trim() || 'PILOT TBD';
+      const copilot = String(document.getElementById('offflt_copilot')?.value || '').trim();
       const from = String(document.getElementById('offflt_from')?.value || '').trim().toUpperCase();
       const to = String(document.getElementById('offflt_to')?.value || '').trim().toUpperCase();
       const ackLicense = !!(document.getElementById('offflt_ack_license') || {}).checked;
@@ -29117,6 +29140,10 @@ function _rbcHandlePhotoFile(file) {
 
       if (!date || !acft || !from || !to) {
         M.toast({ html: 'Fill Date, Aircraft, From, To', classes: 'orange' });
+        return;
+      }
+      if (copilot && copilot.toUpperCase() === pilot.toUpperCase()) {
+        M.toast({ html: 'Pilot and copilot must be different people', classes: 'orange' });
         return;
       }
 
@@ -29185,7 +29212,7 @@ function _rbcHandlePhotoFile(file) {
         time: missionTime,
         acft: acft,
         pilot: pilot,
-        copilot: '',
+        copilot: copilot,
         type: 'Offline Flight',
         notes: (`[OFFLINE FLIGHT][ROUTE ${String(routeHyphen || (from + '-' + to)).replace(/\s+/g, ' ').trim()}][RESERVE 1.0H ${Math.round(reserveFuel)}L][TKOF EXTRA 5L]${licenseWarning}${dutyWarning}${ackAuth ? ' [ACK RUNWAY AUTHORIZATION]' : ''}`).trim(),
         legs: [{
@@ -30208,11 +30235,11 @@ async function readOfflineMissionPackage_() {
       ).catch(error => ({ state: 'invalid', reason: error.message || String(error) })).then(result => {
         _offlinePackageSnapshot = result;
         _offlinePackageRead = null;
-        if (result.state === 'complete') {
+        if (result.referenceReady || result.state === 'complete') {
           appData = { ...appData, aircraft: structuredClone(result.pack.references.startup.aircraft || []) };
           window.appData = appData;
         }
-        if (result.state === 'complete' && !isServerAvailable()) {
+        if ((result.referenceReady || result.state === 'complete') && !isServerAvailable()) {
           const startup = structuredClone(result.pack.references.startup);
           for (const item of getOutboxItems()) {
             if (item.method !== 'recordDebriefLog') continue;
@@ -30230,6 +30257,7 @@ async function readOfflineMissionPackage_() {
           appData = { ...appData, ...startup };
           window.appData = appData;
         }
+        updateOfflineFlightButtonState();
         _recomputeOverallReadiness_();
         return result;
       });
@@ -30272,7 +30300,50 @@ async function readOfflineMissionPackage_() {
           const next = points[(i + 1) % points.length];
           return sum + p.CG_Arm_X * next.Weight_Y - next.CG_Arm_X * p.Weight_Y;
         }, 0)) > 0;
-      if (!pack.missions.length) missing.add('mission details');
+      const referenceMissing = new Set(list(report.referenceErrors));
+      if (report.referenceReady === true) {
+        if (!list(startup.aircraft).length || !list(startup.pilots).length || !list(startup.airports).length) referenceMissing.add('aircraft, crew or airport references');
+        if (!list(refs.airportRecords).some(row => norm(row?.ICAO) &&
+            norm(row?.RWY_IDENT || row?.RWY || row?.RUNWAY || row?.RUNWAY_DESIGNATOR) &&
+            positive(row?.LENGTH_OFFICIAL || row?.LENGTH_METERS || row?.LENGTH_M) &&
+            norm(row?.SURFACE_ACTUAL || row?.SURFACE_OFFICIAL || row?.SURFACE)) ||
+            !list(startup.airports).some(usablePoint)) referenceMissing.add('airport and runway references');
+        if (!Array.isArray(refs.pilotAircraftAuthorizations)) referenceMissing.add('pilot aircraft authorizations');
+        const baseRows = list(refs.performanceReferences?.global?.baseRows);
+        const factors = list(refs.performanceReferences?.global?.perfRows);
+        const groups = [
+          [['DA_FT', 'DA'], ['TO_MULTIPLIER', 'LDG_MULTIPLIER']],
+          [['WIND_KTS', 'WIND'], ['TAKEOFF_HEAD', 'TAKEOFF_TAIL', 'LANDING_HEAD', 'LANDING_TAIL']],
+          [['FLAP_SETTING'], ['FLAP_FACTOR']],
+          [['SLOPE'], ['TAKEOFF_UP', 'TAKEOFF_DOWN', 'LANDING_UP', 'LANDING_DOWN']]
+        ];
+        if (!groups.every(([keys, columns]) => columns.every(column =>
+          factors.some(row => keys.some(key => number(row?.[key])) && positive(row?.[column])))) ||
+          !factors.some(row => String(row?.HUMIDITY ?? '').trim() && positive(row?.HUMIDITY_FACTOR)) ||
+          !factors.some(row => norm(row?.SURFACE) && ['TAKEOFF_DRY', 'TAKEOFF_WET', 'LANDING_DRY', 'LANDING_WET']
+            .every(column => positive(row?.[column])))) referenceMissing.add('performance references');
+        for (const aircraft of list(startup.aircraft)) {
+          const reg = _offfltNormalizeReg_(aircraft?.reg);
+          const record = refs.aircraftRecords?.[reg];
+          const type = norm(record?.AIRCRAFT_TYPE);
+          if (!reg || !record || !type || !positive(record.EMPTY_WEIGHT) || !number(record.EMPTY_ARM) ||
+              !positive(record.MTOW) || !number(record.CURRENT_TACH) ||
+              !['SERVICEABLE', 'GROUNDED'].includes(norm(record.TECH_STATUS)) ||
+              !polygon(refs.envelopes?.[type]) ||
+              !['PILOT|FRONT|FWD', 'MID|MIDDLE|ROW2|PASS', 'AFT|REAR|ROW3', 'CARGO|BAG|FREIGHT', 'FUEL|TANK']
+                .every(pattern => list(refs.airframeStations?.[type]).some(station =>
+                  new RegExp(pattern).test(norm(station?.STATION_NAME)) && number(station?.ARM))) ||
+              !baseRows.some(row => norm(row?.AIRCRAFT_TYPE) === type &&
+                positive(row?.WEIGHT_KG ?? row?.WEIGHT) && positive(row?.TO_ROLL_M ?? row?.TO_ROLL) &&
+                positive(row?.LDG_ROLL_M ?? row?.LDG_ROLL))) {
+            referenceMissing.add('aircraft configuration, airframe or CG envelope: ' + reg);
+          }
+        }
+      } else if (!pack.missions.length) {
+        referenceMissing.add('independent reference completeness');
+      }
+      const referenceReady = report.referenceReady === true && !referenceMissing.size;
+      if (report.referenceReady === true || !pack.missions.length) referenceMissing.forEach(value => missing.add(value));
       if (!obj(refs.operationalSettings) ||
           !positive(refs.operationalSettings.DUTY_LANDING_THRESHOLD_KTS) ||
           !positive(refs.operationalSettings.DUTY_TOUCH_AND_GO_CONFIRM_KTS)) missing.add('operational settings');
@@ -30378,7 +30449,7 @@ async function readOfflineMissionPackage_() {
       if (report.eligibleCount !== pack.missions.length) missing.add('eligible mission count');
       return {
         state: report.ready && !missing.size && !errors.size ? 'complete' : 'incomplete',
-        pack, missionCount, envelopeCount, legCount, missing: [...missing], errors: [...errors]
+        pack, referenceReady, missionCount, envelopeCount, legCount, missing: [...missing], errors: [...errors]
       };
     }
 
@@ -30409,13 +30480,14 @@ async function readOfflineMissionPackage_() {
         if (el) el.textContent = value;
       };
       if (!result.pack) return;
-      set('rlabel-missions', `${result.missionCount}/${result.pack.missions.length} downloaded missions with leg details`);
+      set('rlabel-missions', result.pack.missions.length
+        ? `${result.missionCount}/${result.pack.missions.length} downloaded missions with leg details` : 'No scheduled missions in the download window');
       set('rlabel-cg', result.legCount ? `${result.envelopeCount}/${result.legCount} package legs with valid CG envelopes`
-        : 'No package legs with CG coverage');
+        : (result.referenceReady ? 'Aircraft reference CG envelopes verified' : 'Aircraft reference CG envelopes unavailable'));
       set('rlabel-unknown', result.missing.length ? 'Missing or invalid: ' + result.missing.join(', ')
         : 'Reference checks passed; pilot and aircraft checks apply');
-      _setReadinessDot_('rdot-missions', result.missionCount && result.missionCount === result.pack.missions.length ? 'ok' : 'bad');
-      _setReadinessDot_('rdot-cg', result.legCount && result.envelopeCount === result.legCount ? 'ok' : 'bad');
+      _setReadinessDot_('rdot-missions', !result.pack.missions.length || result.missionCount === result.pack.missions.length ? 'ok' : 'bad');
+      _setReadinessDot_('rdot-cg', result.legCount ? (result.envelopeCount === result.legCount ? 'ok' : 'bad') : (result.referenceReady ? 'ok' : 'bad'));
       _setReadinessDot_('rdot-unknown', result.state === 'complete' ? 'ok' : 'warn');
     }
 

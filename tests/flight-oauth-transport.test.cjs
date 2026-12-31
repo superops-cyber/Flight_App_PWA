@@ -98,6 +98,24 @@ test('authenticated readiness permits replay only when backend writes are enable
   await assert.rejects(f.transport.call('applyFlightSyncOperation', [{}]), error => error.kind === 'writes-disabled');
 });
 
+test('a rejected leg request does not disconnect unrelated authenticated requests', async () => {
+  const f = fixture();
+  f.respond({ status: 200, payload: { done: true, response: {
+    result: { authenticated: true, protocol: 1, actorKey: 'actor-fixture', writesEnabled: true }
+  } } });
+  f.grant(); await flush();
+  for (const status of [200, 400]) {
+    f.respond({ status, payload: { error: { message: 'Expected one authorized Dispatch leg.',
+      details: [{ '@type': 'type.googleapis.com/google.apps.script.v1.ExecutionError' }] } } });
+    await assert.rejects(f.transport.call('getFlightSyncBaseline', ['missing-leg']),
+      error => error.backendRejected && /authorized Dispatch leg/.test(error.message));
+    assert.equal(f.transport.getReadiness().actorKey, 'actor-fixture');
+  }
+  f.respond({ status: 200, payload: { done: true, response: { result: { json: 'fixture' } } } });
+  assert.equal((await f.transport.call('exportOfflineMissionPackage', [7])).json, 'fixture');
+  assert.equal(f.requests.length, 4);
+});
+
 test('notification delivery and resolution use the authenticated write gate', async () => {
   const f = fixture();
   f.grant(); await flush();
