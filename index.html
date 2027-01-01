@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.01.2 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.01.3 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -32849,6 +32849,8 @@ async function readOfflineMissionPackage_() {
           <div id="water-rwy-angle-list" style="font-size:0.8rem; color:#555;">No angles captured.</div>
           <div id="water-rwy-feature-list" style="font-size:0.8rem; color:#555;">No features captured.</div>
           <div style="display:flex; justify-content:flex-end; gap:8px;">
+            <span id="water-rwy-draft-status" role="status" style="align-self:center; font-size:0.78rem;"></span>
+            <button class="btn-flat" onclick="waterRwyDiscardDraft()">Discard draft</button>
             <button class="btn-flat" onclick="closeWaterRunwaySurveyTool()">Cancel</button>
             <button class="btn green darken-3" id="water-rwy-submit" onclick="submitWaterRunwaySurvey()">SUBMIT FOR REVIEW</button>
           </div>
@@ -34012,12 +34014,180 @@ async function readOfflineMissionPackage_() {
     return 'W-' + (cleaned || 'UNNAMED');
   }
 
+  const WATER_SURVEY_DRAFT_PREFIX = 'mba_water_runway_survey_draft_v1:';
+  let waterSurveyDraftActor = '';
+  let waterSurveyDraftRaw = null;
+  let waterSurveyDraftTimer = null;
+  let waterSurveyDraftOpen = false;
+  let waterSurveyDraftListeners = false;
+
+  function _waterSurveyDraftActor_() {
+    const saved = window.__PWA_TOOL_PACKAGE_ACTOR__?.() || '';
+    const current = window.__PWA_OAUTH_ACTOR_KEY__?.() || '';
+    if (!saved) throw new Error('Download an authenticated reference package to save a draft.');
+    if (current && current !== saved) throw new Error('The signed-in account does not match the saved package.');
+    return saved;
+  }
+
+  function _waterSurveyDraftKey_(actor) {
+    return WATER_SURVEY_DRAFT_PREFIX + encodeURIComponent(actor);
+  }
+
+  function _waterSurveyDraftStatus_(message, error) {
+    const status = document.getElementById('water-rwy-draft-status');
+    if (status) {
+      status.textContent = message;
+      status.style.color = error ? '#b71c1c' : '#1b5e20';
+    }
+    if (error) console.error('Water survey draft:', message);
+  }
+
+  function _waterSurveySaveDraft_() {
+    if (!waterSurveyDraftOpen) return true;
+    try {
+      const actor = _waterSurveyDraftActor_();
+      if (!waterSurveyDraftActor) {
+        if (localStorage.getItem(_waterSurveyDraftKey_(actor)) !== null) {
+          throw new Error('A saved draft already exists for this account; it has not been overwritten.');
+        }
+        waterSurveyDraftActor = actor;
+      }
+      if (actor !== waterSurveyDraftActor) throw new Error('Account changed while this survey was open.');
+      const key = _waterSurveyDraftKey_(actor);
+      if (localStorage.getItem(key) !== waterSurveyDraftRaw) {
+        throw new Error('The saved draft changed in another tab. Close that tab and reopen this survey.');
+      }
+      const state = JSON.parse(JSON.stringify(waterRunwaySurveyState));
+      state.gps.watchId = null;
+      state.gps.tracking = false;
+      const inputs = {};
+      document.querySelectorAll('#water-rwysurvey-modal input, #water-rwysurvey-modal select, #water-rwysurvey-modal textarea')
+        .forEach(function(element) {
+          if (element.id && element.type !== 'file') inputs[element.id] = element.value;
+        });
+      const raw = JSON.stringify({ version: 1, actor: actor, savedAt: new Date().toISOString(), state: state, inputs: inputs,
+        createPanelOpen: document.getElementById('water-rwy-create-panel').style.display !== 'none' });
+      localStorage.setItem(key, raw);
+      waterSurveyDraftRaw = raw;
+      _waterSurveyDraftStatus_('Draft saved on this device.', false);
+      return true;
+    } catch (error) {
+      _waterSurveyDraftStatus_('Draft not saved: ' + error.message, true);
+      return false;
+    }
+  }
+
+  function _waterSurveyRestoreDraft_(draft) {
+    if (!draft || draft.version !== 1 || draft.actor !== waterSurveyDraftActor ||
+        !draft.state || typeof draft.state !== 'object' || !draft.state.gps ||
+        !Array.isArray(draft.state.gps.points) || !Array.isArray(draft.state.captures) ||
+        !Array.isArray(draft.state.features) || !draft.inputs || typeof draft.inputs !== 'object') {
+      throw new Error('The saved draft is invalid; it has been preserved.');
+    }
+    const inputs = draft.inputs;
+    const icao = document.getElementById('water-rwy-icao');
+    icao.value = inputs['water-rwy-icao'] || draft.state.icao || '';
+    waterRwyRefreshRunwayOptions();
+    const existing = document.getElementById('water-rwy-existing');
+    const selected = inputs['water-rwy-existing'] || '';
+    if (selected && !Array.from(existing.options).some(option => option.value === selected)) {
+      const option = document.createElement('option');
+      option.value = selected;
+      option.textContent = selected + ' (saved draft)';
+      existing.appendChild(option);
+    }
+    existing.value = selected;
+    waterRwyApplyDirectionOptions(draft.state.selectedPair || '');
+    Object.keys(inputs).forEach(function(id) {
+      const element = document.getElementById(id);
+      if (element && element.closest('#water-rwysurvey-modal') && element.type !== 'file') element.value = inputs[id];
+    });
+    document.getElementById('water-rwy-create-panel').style.display = draft.createPanelOpen ? 'block' : 'none';
+    window.waterRunwaySurveyState = draft.state;
+    waterRunwaySurveyState.gps.watchId = null;
+    waterRunwaySurveyState.gps.tracking = false;
+    document.getElementById('water-rwy-auto-name').textContent =
+      _waterRwyAutoName_(inputs['water-rwy-name'] || '');
+    document.getElementById('water-rwy-live').textContent =
+      'GPS paused. Saved distance: ' + Math.round(Number(waterRunwaySurveyState.gps.lastProjectedDistanceM || 0)) + 'm.';
+    const midpoint = waterRunwaySurveyState.midpoint;
+    if (midpoint) document.getElementById('water-rwy-midpoint').textContent =
+      'Midpoint: ' + Number(midpoint.lat).toFixed(6) + ', ' + Number(midpoint.lon).toFixed(6) +
+      ' (±' + Math.round(Number(midpoint.acc)) + 'm)';
+    waterRwySetAnglePhotoStatus_(waterRunwaySurveyState.pendingAnglePhoto
+      ? 'Photo: ' + String(waterRunwaySurveyState.pendingAnglePhoto.name || 'saved') : 'No angle photo selected.');
+    waterRwyRenderLists();
+    _waterSurveyDraftStatus_('Saved draft restored. GPS is paused.', false);
+  }
+
+  function waterRwyDiscardDraft() {
+    if (!window.confirm('Discard this water runway survey draft? This cannot be undone.')) return;
+    try {
+      if (waterSurveyDraftActor) {
+        const actor = _waterSurveyDraftActor_();
+        if (actor !== waterSurveyDraftActor) throw new Error('Account changed while this survey was open.');
+        const key = _waterSurveyDraftKey_(actor);
+        if (localStorage.getItem(key) !== waterSurveyDraftRaw) throw new Error('The saved draft changed in another tab.');
+        localStorage.removeItem(key);
+      }
+      waterSurveyDraftRaw = null;
+      waterSurveyDraftOpen = false;
+      clearInterval(waterSurveyDraftTimer);
+      waterRwyStopGps(true);
+      _waterRwyResetState_();
+      document.getElementById('water-rwysurvey-modal').style.display = 'none';
+    } catch (error) {
+      _waterSurveyDraftStatus_('Draft not discarded: ' + error.message, true);
+    }
+  }
+
   function openWaterRunwaySurveyTool() {
     const modal = document.getElementById('water-rwysurvey-modal');
     if (!modal) return;
+    if (waterSurveyDraftOpen) {
+      try {
+        if (waterSurveyDraftActor && _waterSurveyDraftActor_() !== waterSurveyDraftActor) {
+          throw new Error('Account changed while this survey was open.');
+        }
+        modal.style.display = 'block';
+      } catch (error) {
+        if (window.M) M.toast({ html: 'Water survey draft unavailable: ' + error.message, classes: 'red' });
+        console.error('Water survey draft unavailable:', error);
+      }
+      return;
+    }
+    let raw = null;
+    let actorError = '';
+    try {
+      waterSurveyDraftActor = _waterSurveyDraftActor_();
+    } catch (error) {
+      waterSurveyDraftActor = '';
+      actorError = error.message;
+    }
+    try {
+      if (waterSurveyDraftActor) {
+        raw = localStorage.getItem(_waterSurveyDraftKey_(waterSurveyDraftActor));
+        if (raw !== null) {
+          const draft = JSON.parse(raw);
+          if (!draft || draft.version !== 1 || draft.actor !== waterSurveyDraftActor || !draft.state ||
+              !draft.state.gps || !Array.isArray(draft.state.gps.points) || !Array.isArray(draft.state.captures) ||
+              !Array.isArray(draft.state.features) || !draft.inputs || typeof draft.inputs !== 'object') {
+            throw new Error('The saved draft is invalid; it has been preserved.');
+          }
+        }
+      }
+    } catch (error) {
+      if (window.M) M.toast({ html: 'Water survey draft unavailable: ' + error.message, classes: 'red' });
+      console.error('Water survey draft unavailable:', error);
+      return;
+    }
     _waterRwyResetState_();
     modal.style.display = 'block';
 
+    modal.querySelectorAll('input:not([type="file"]), textarea').forEach(function(element) { element.value = ''; });
+    document.getElementById('water-rwy-feature-type').selectedIndex = 0;
+    document.getElementById('water-rwy-create-panel').style.display = 'none';
+    document.getElementById('water-rwy-midpoint').textContent = 'Midpoint: not marked';
     const icaos = _waterRwyUniqueIcaos_();
     const icaoInput = document.getElementById('water-rwy-icao');
     if (icaoInput) icaoInput.value = icaos.length ? icaos[0] : '';
@@ -34026,10 +34196,37 @@ async function readOfflineMissionPackage_() {
     waterRwyRefreshRunwayOptions();
     waterRwySetAnglePhotoStatus_('No angle photo selected.');
     waterRwyRenderLists();
+    try {
+      waterSurveyDraftRaw = raw;
+      if (raw !== null) _waterSurveyRestoreDraft_(JSON.parse(raw));
+      else if (actorError) _waterSurveyDraftStatus_('Draft not saved: ' + actorError, true);
+      else _waterSurveyDraftStatus_('Draft will be saved on this device.', false);
+      waterSurveyDraftOpen = true;
+      if (!waterSurveyDraftListeners) {
+        ['input', 'change', 'click'].forEach(function(type) {
+          modal.addEventListener(type, function() { setTimeout(_waterSurveySaveDraft_, 0); });
+        });
+        window.addEventListener('pagehide', _waterSurveySaveDraft_);
+        waterSurveyDraftListeners = true;
+      }
+      waterSurveyDraftTimer = setInterval(_waterSurveySaveDraft_, 4000);
+    } catch (error) {
+      modal.style.display = 'none';
+      console.error('Water survey draft restore failed:', error);
+      if (window.M) M.toast({ html: 'Water survey draft could not be restored; it was preserved.', classes: 'red' });
+    }
   }
 
   function closeWaterRunwaySurveyTool() {
-    waterRwyStopGps(true);
+    if (!_waterSurveySaveDraft_()) {
+      if (!window.confirm('The draft could not be saved. Close it in memory only? It will be lost on refresh or restart.')) return;
+      waterRwyStopGps(false);
+      document.getElementById('water-rwysurvey-modal').style.display = 'none';
+      return;
+    }
+    waterRwyStopGps(false);
+    waterSurveyDraftOpen = false;
+    clearInterval(waterSurveyDraftTimer);
     const modal = document.getElementById('water-rwysurvey-modal');
     if (modal) modal.style.display = 'none';
   }
@@ -34132,6 +34329,7 @@ async function readOfflineMissionPackage_() {
         acc: Number(c.accuracy || 9999),
         markedAt: new Date().toISOString()
       };
+      _waterSurveySaveDraft_();
       const el = document.getElementById('water-rwy-midpoint');
       if (el) {
         el.textContent = 'Midpoint: ' + waterRunwaySurveyState.midpoint.lat.toFixed(6) + ', ' + waterRunwaySurveyState.midpoint.lon.toFixed(6)
@@ -34275,6 +34473,7 @@ async function readOfflineMissionPackage_() {
       st.gps.points.push(fix);
       if (!st.gps.startFix) st.gps.startFix = fix;
       st.gps.lastProjectedDistanceM = Math.round(_waterRwyProjectedDistance_(st.gps.startFix, fix, st.headingDeg));
+      _waterSurveySaveDraft_();
       const live = document.getElementById('water-rwy-live');
       if (live) {
         live.textContent = 'Tracking ' + st.selectedDirection + ' · distance ' + st.gps.lastProjectedDistanceM + 'm · acc ±' + Math.round(fix.acc) + 'm';
