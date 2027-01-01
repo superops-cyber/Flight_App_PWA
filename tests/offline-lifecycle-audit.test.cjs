@@ -52,7 +52,7 @@ function client(dir, options = {}) {
   const context = {
     window: {}, activeMission: null, currentTab: 1, TAB_FIELD_STATE_PREFIX: 'mba_tab_field_state_v2',
     ACTIVE_FLIGHT_KEY: 'mba_active_flight_v1',
-    FLIGHT_SYNC_METHODS: new Set(['saveMissionToLog', 'recordDebriefLog', 'recordArrivalOnBlocks', 'releaseBrakes',
+    FLIGHT_SYNC_METHODS: new Set(['createOfflineFlight', 'saveMissionToLog', 'recordDebriefLog', 'recordArrivalOnBlocks', 'releaseBrakes',
       'saveWBToLog', 'logFuelChange', 'submitRunwayApprovalRequest']),
     crypto, navigator: { onLine: !!options.online },
     flightSyncCompleted: false, flightSyncRetryTimer: null, flightSyncRetryCount: 0,
@@ -91,7 +91,7 @@ function client(dir, options = {}) {
   }
   const names = ['cacheSet', 'cacheGet', 'getCacheEnvelope', 'getOutboxItems', 'setOutboxItems', 'getFailedOutboxCount',
     '_flightSyncLegId_', '_flightSyncEligible_', '_missionIdFromLegId_', '_outboxMissionKey_', '_outboxMissionHeads_', '_flightSyncBaselineKey_',
-    '_syncCanonical_', '_syncRequestParts_', '_acknowledgeOutboxItem_', 'reconcileOutboxReceipts',
+    '_syncCanonical_', '_syncRequestParts_', '_flightSyncWire_', '_acknowledgeOutboxItem_', '_acknowledgeOfflineCreation_', 'reconcileOutboxReceipts',
     'retryFailedOutboxItems', 'executeServerMethod', 'enqueueOutboxAction', 'runOrQueueServerAction',
     'processOutboxQueue', '_tabFieldStateKey_', '_tabCollectFieldState_', '_tabPersistFieldState_',
     '_tabRestoreFieldState_', '_isLegComplete_', '_firstPendingLeg_', 'getActiveLeg_',
@@ -857,6 +857,82 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(s.store.read().review.length, 3);
   });
 
+  test('offline creation receipt precedes real baseline and later flight operations after restart', async t => {
+    const dir = fixture(t), id = 'OFL261220-abcdef0123456789abcdef0123456789-01';
+    const actorKey = 'fixture-actor', creationId = 'server-creation-id', calls = [];
+    const offline = client(dir);
+    offline.context._offlinePackageSnapshot = { state: 'complete', pack: { syncActorKey: actorKey } };
+    const action = { method: 'createOfflineFlight', flightLegId: id, args: [{
+      mission: { date: '2026-12-20', type: 'Offline Flight', legs: [{ flightLegId: id }] },
+      acknowledgements: { license: true, duty: true, runwayAuthorization: true }
+    }] };
+    offline.context.runOrQueueServerAction(action);
+    offline.queue('saveMissionToLog', { ...first, flightLegId: id });
+    offline.queue('saveWBToLog', id, { actualLoadJSON: '{}' });
+    const original = offline.pending()[0], committed = { status: 'persisted', operationId: original.id,
+      flightLegId: id, missionId: id.slice(0, -3), missionCreationId: creationId, revision: 'creation:receipt' };
+    let lost = true, revision = 'actual-baseline';
+    const transport = async (method, args) => {
+      calls.push({ method, operation: structuredClone(args[0]) });
+      if (method === 'createOfflineFlight') {
+        if (lost) { lost = false; throw Error('Lost committed response'); }
+        return { ...committed, duplicate: true };
+      }
+      if (method === 'reconcileFlightSyncOperation') return { ...committed, duplicate: true };
+      if (method === 'getFlightSyncBaseline') return { flightLegId: id, actorKey, missionCreationId: creationId, revision };
+      assert.equal(method, 'applyFlightSyncOperation');
+      assert.equal(args[0].missionCreationId, creationId);
+      assert.equal(args[0].revision, revision);
+      revision += '-next';
+      return { status: 'persisted', operationId: args[0].id, flightLegId: id, revision };
+    };
+    await client(dir, { online: true, sync: true, transport }).context.processOutboxQueue();
+    assert.equal(offline.pending()[0].attempts, 1);
+    const restarted = client(dir, { online: true, sync: true, transport });
+    await restarted.context.processOutboxQueue();
+    assert.deepEqual(restarted.pending(), []);
+    assert.deepEqual(calls[0].operation, calls[1].operation);
+    assert.deepEqual(calls.map(call => call.method), ['createOfflineFlight', 'createOfflineFlight',
+      'reconcileFlightSyncOperation', 'getFlightSyncBaseline', 'applyFlightSyncOperation', 'applyFlightSyncOperation']);
+    assert.equal(restarted.context.getCacheEnvelope('mba_offline_creation_receipt_v1:' + id).receipt.missionCreationId, creationId);
+    assert.equal(restarted.context.getCacheEnvelope(restarted.context._flightSyncBaselineKey_(id)).revision, revision);
+  });
+
+  test('creation never rewrites an already transmitted dependent operation', async t => {
+    const dir = fixture(t), id = 'OFL261220-1234567890abcdef1234567890abcdef-01';
+    const offline = client(dir);
+    offline.context._offlinePackageSnapshot = { state: 'complete', pack: { syncActorKey: 'fixture-actor' } };
+    offline.context.runOrQueueServerAction({ method: 'createOfflineFlight', flightLegId: id,
+      args: [{ mission: { legs: [{ flightLegId: id }] }, acknowledgements: {
+        license: true, duty: true, runwayAuthorization: true } }] });
+    offline.queue('saveMissionToLog', { ...first, flightLegId: id });
+    const items = offline.pending();
+    items[1].sentAt = '2026-12-20T14:00:00.000Z';
+    offline.context.setOutboxItems(items);
+    const before = offline.pending()[1];
+    const receipt = { status: 'persisted', operationId: items[0].id, flightLegId: id,
+      missionId: id.slice(0, -3), missionCreationId: 'creation-identity', revision: 'creation:receipt' };
+    const online = client(dir, { online: true, sync: true, transport: async method => {
+      if (method === 'getFlightSyncBaseline') return { flightLegId: id, actorKey: 'fixture-actor',
+        missionCreationId: receipt.missionCreationId, revision: 'real-baseline' };
+      assert.ok(['createOfflineFlight', 'reconcileFlightSyncOperation'].includes(method));
+      return receipt;
+    } });
+    await online.context.processOutboxQueue();
+    assert.equal(online.pending().length, 2);
+    assert.deepEqual(online.pending()[1], before);
+  });
+
+  test('legacy queued saveMission remains unchanged for manual review', async t => {
+    const dir = fixture(t), offline = client(dir);
+    const legacy = { id: 'outbox_legacy-fixture', method: 'saveMission', status: 'pending',
+      args: [{ date: '2026-12-20', legs: [{ flightLegId: 'OFL261220-12345-01' }] }] };
+    offline.context.setOutboxItems([legacy]);
+    const connected = client(dir, { online: true, sync: true, transport: () => assert.fail('Legacy mission was sent') });
+    await connected.context.processOutboxQueue();
+    assert.deepEqual(connected.pending(), [legacy]);
+  });
+
   test('a failed atomic batch leaves both Sheets and the persistent review list unchanged', async t => {
     const { offline, s, connected } = syncFixture(t);
     offline.queue('releaseBrakes', { flightLegId: A, missionId, riskTotal: 7, chatMessage: 'Fixture dispatch' });
@@ -910,6 +986,19 @@ if (process.argv[2] === '--fixture-child') {
     assert.deepEqual(s.post('flightSyncConnectivityProbe', [nonce, A]),
       { success: true, data: { probe: 'flight-sync-connectivity-v1', nonce, writesEnabled: true, outcome: 'writes-enabled' } });
     assert.deepEqual(s.openedIds, []);
+  });
+
+  test('HTTP bridge refuses an offline flight bound to another account', t => {
+    const s = server(fixture(t), true);
+    const operation = { id: 'outbox_wrong_actor_123', actorKey: 'wrong-account',
+      flightLegId: 'OFL261220-12345-01', method: 'saveMissionToLog', args: [] };
+    const before = s.store.read();
+    for (const action of ['createOfflineFlight', 'applyFlightSyncOperation', 'reconcileFlightSyncOperation']) {
+      const result = s.post(action, [operation]);
+      assert.equal(result.success, true);
+      assert.equal(result.data.status, 'conflict');
+    }
+    assert.deepEqual(s.store.read(), before);
   });
 
   test('offline sync fails closed without a usable development spreadsheet ID; online readers remain bound', t => {

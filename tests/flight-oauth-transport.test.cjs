@@ -94,8 +94,11 @@ test('authenticated readiness permits replay only when backend writes are enable
   f.respond({ status: 200, payload: { done: true, response: { result: ack } } });
   assert.deepEqual(JSON.parse(JSON.stringify(await f.transport.call('applyFlightSyncOperation', [{ id: 'fixture' }]))), ack);
   assert.deepEqual(JSON.parse(f.requests[1].options.body).parameters, ['applyFlightSyncOperation', [{ id: 'fixture' }]]);
+  f.respond({ status: 200, payload: { done: true, response: { result: ack } } });
+  assert.deepEqual(JSON.parse(JSON.stringify(await f.transport.call('createOfflineFlight', [{ id: 'creation' }]))), ack);
   f.offline();
   await assert.rejects(f.transport.call('applyFlightSyncOperation', [{}]), error => error.kind === 'writes-disabled');
+  await assert.rejects(f.transport.call('createOfflineFlight', [{}]), error => error.kind === 'writes-disabled');
 });
 
 test('a rejected leg request does not disconnect unrelated authenticated requests', async () => {

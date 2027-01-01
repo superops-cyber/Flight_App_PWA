@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.4 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.5 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -25342,7 +25342,7 @@ function _rbcHandlePhotoFile(file) {
     let _restoringFlightDraft = false;
     let _recoveredReleaseNeedsReview = '';
     const ACTIVE_FLIGHT_KEY = 'mba_active_flight_v1';
-    const FLIGHT_SYNC_METHODS = new Set(['saveMissionToLog', 'saveWBToLog', 'releaseBrakes', 'recordAirborne',
+    const FLIGHT_SYNC_METHODS = new Set(['createOfflineFlight', 'saveMissionToLog', 'saveWBToLog', 'releaseBrakes', 'recordAirborne',
       'recordLanded', 'clearAutoLoggedLanded', 'recordTouchAndGo', 'saveTakeoffRollToLog',
       'recordArrivalOnBlocks', 'recordDebriefLog', 'submitRunwayApprovalRequest', 'sendFlightFollowMessage',
       'sendEnroutePositionReport', 'sendDispatchEmail', 'logFuelChange']);
@@ -26807,8 +26807,13 @@ function _rbcHandlePhotoFile(file) {
         ? (packageBaseline && baseline?.packageRevision === packageBaseline.revision && baseline.actorKey === packageBaseline.actorKey
           ? baseline : packageBaseline)
         : baseline;
-      const binding = previous || currentBaseline || (!legId && action.method === 'logFuelChange'
+      const binding = previous || currentBaseline || (action.method === 'createOfflineFlight'
+        ? { actorKey: pack?.syncActorKey || '' } : null) || (!legId && action.method === 'logFuelChange'
         ? { actorKey: pack?.syncActorKey || window.__PWA_OAUTH_ACTOR_KEY__?.() || '' } : null);
+      if (action.method === 'createOfflineFlight' && (!legId || !binding?.actorKey || previous || currentBaseline)) {
+        _flightRecoveryMessage_('Offline flight creation requires an unambiguous downloaded account binding and a new flight identity.');
+        return false;
+      }
       items.push({
         id: 'outbox_' + crypto.randomUUID(),
         method: String(action.method || '').trim(),
@@ -26881,6 +26886,16 @@ function _rbcHandlePhotoFile(file) {
         .concat(item.missionCreationId ? [item.missionCreationId] : []);
     }
 
+    function _flightSyncWire_(item) {
+      const operation = { id: item.id, method: item.method, args: item.args, flightLegId: _flightSyncLegId_(item),
+        actorKey: item.actorKey, queuedAt: item.queuedAt };
+      if (item.method !== 'createOfflineFlight') {
+        operation.missionCreationId = item.missionCreationId || '';
+        operation.revision = item.revision || '';
+      }
+      return operation;
+    }
+
     async function _syncFingerprint_(item, legacy) {
       const parts = _syncRequestParts_(item);
       const data = new TextEncoder().encode(legacy ? JSON.stringify(parts) : _syncCanonical_(parts));
@@ -26931,11 +26946,43 @@ function _rbcHandlePhotoFile(file) {
           missionCreationId: item.missionCreationId || '', packageRevision: item.packageRevision || '' },
         'flight synchronization baseline')) return false;
       const remaining = latest.filter(entry => entry.id !== item.id).map(entry => (
-        _flightSyncLegId_(entry) === flightLegId && entry.revision && entry.revision === item.revision &&
+        _flightSyncLegId_(entry) === flightLegId && !entry.sentAt && !entry.attempts &&
+          entry.revision && entry.revision === item.revision &&
           entry.actorKey === item.actorKey && entry.missionCreationId === item.missionCreationId
           ? { ...entry, revision: result.revision } : entry
       ));
       return setOutboxItems(remaining);
+    }
+
+    async function _acknowledgeOfflineCreation_(item, result) {
+      const flightLegId = _flightSyncLegId_(item);
+      if (result?.status !== 'persisted' || result.operationId !== item.id ||
+          result.flightLegId !== flightLegId || result.missionId !== _missionIdFromLegId_(flightLegId) ||
+          !result.missionCreationId || !String(result.revision || '').startsWith('creation:')) return false;
+      const verified = await window.__PWA_HTTP_TRANSPORT__('reconcileFlightSyncOperation', [_flightSyncWire_(item)]);
+      if (verified?.status !== 'persisted' || verified.operationId !== item.id ||
+          verified.flightLegId !== flightLegId || verified.missionId !== result.missionId ||
+          verified.missionCreationId !== result.missionCreationId || verified.revision !== result.revision) return false;
+      const receiptKey = 'mba_offline_creation_receipt_v1:' + flightLegId;
+      const existing = getCacheEnvelope(receiptKey);
+      if (existing && (_syncCanonical_(_syncRequestParts_(existing.operation)) !== _syncCanonical_(_syncRequestParts_(item)) ||
+          existing.operation.actorKey !== item.actorKey || existing.receipt.missionCreationId !== result.missionCreationId)) return false;
+      if (!_writeFlightLocal_(receiptKey, { operation: item, receipt: verified }, 'offline creation receipt')) return false;
+      const baseline = await window.__PWA_HTTP_TRANSPORT__('getFlightSyncBaseline', [flightLegId]);
+      if (baseline?.flightLegId !== flightLegId || baseline.actorKey !== item.actorKey ||
+          baseline.missionCreationId !== result.missionCreationId || !baseline.revision ||
+          String(baseline.revision).startsWith('creation:')) return false;
+      const latest = getOutboxItems();
+      const queued = latest.find(entry => entry.id === item.id);
+      if (!queued || _syncCanonical_(_syncRequestParts_(queued)) !== _syncCanonical_(_syncRequestParts_(item)) ||
+          queued.actorKey !== item.actorKey) return false;
+      const following = latest.filter(entry => entry.id !== item.id && _flightSyncLegId_(entry) === flightLegId);
+      if (following.some(entry => entry.actorKey !== item.actorKey || entry.attempts || entry.sentAt ||
+          entry.missionCreationId || entry.revision)) return false;
+      if (!_writeFlightLocal_(_flightSyncBaselineKey_(flightLegId), baseline, 'flight synchronization baseline')) return false;
+      return setOutboxItems(latest.filter(entry => entry.id !== item.id).map(entry =>
+        _flightSyncLegId_(entry) === flightLegId
+          ? { ...entry, missionCreationId: baseline.missionCreationId, revision: baseline.revision } : entry));
     }
 
     async function recoverLegacyBriefingReceipt() {
@@ -27002,10 +27049,17 @@ function _rbcHandlePhotoFile(file) {
           const item = _outboxMissionHeads_(getOutboxItems()).find(entry =>
             !blocked.has(_outboxMissionKey_(entry)) && _flightSyncEligible_(entry));
           if (!item) break;
-          const result = await window.__PWA_HTTP_TRANSPORT__('reconcileFlightSyncOperation',
-            [{ ...item, flightLegId: _flightSyncLegId_(item) }]);
+          const result = await window.__PWA_HTTP_TRANSPORT__('reconcileFlightSyncOperation', [_flightSyncWire_(item)]);
           if (result?.status === 'persisted') {
-            if (!_acknowledgeOutboxItem_(item, result)) throw new Error('Verified receipt could not be saved locally.');
+            let acknowledged;
+            try {
+              acknowledged = item.method === 'createOfflineFlight'
+                ? await _acknowledgeOfflineCreation_(item, result) : _acknowledgeOutboxItem_(item, result);
+            } catch (error) {
+              console.warn('Creation receipt or baseline verification failed:', error);
+              acknowledged = false;
+            }
+            if (!acknowledged) throw new Error('Verified receipt or flight baseline could not be saved locally.');
             verified++;
           } else {
             blocked.add(_outboxMissionKey_(item));
@@ -27037,9 +27091,16 @@ function _rbcHandlePhotoFile(file) {
             !blocked.has(_outboxMissionKey_(entry)) && _flightSyncEligible_(entry) && !['failed', 'conflict'].includes(entry.status));
           if (!item) break;
           const flightLegId = _flightSyncLegId_(item);
+          if (/^OFL\d{6}-/i.test(flightLegId) && !item.sentAt) {
+            const latest = getOutboxItems();
+            if (!latest.some(entry => entry.id === item.id) || !setOutboxItems(latest.map(entry =>
+              entry.id === item.id ? { ...entry, sentAt: new Date().toISOString() } : entry))) break;
+          }
           let result;
           try {
-            result = await window.__PWA_HTTP_TRANSPORT__('applyFlightSyncOperation', [{ ...item, flightLegId }]);
+            result = await window.__PWA_HTTP_TRANSPORT__(
+              item.method === 'createOfflineFlight' ? 'createOfflineFlight' : 'applyFlightSyncOperation',
+              [_flightSyncWire_(item)]);
           } catch (error) {
             if (error.authRequired) break;
             result = { status: error.backendRejected ? 'rejected' : 'retry', error: error.message };
@@ -27048,7 +27109,19 @@ function _rbcHandlePhotoFile(file) {
           if (!latest.some(entry => entry.id === item.id)) break;
           if (result?.status === 'persisted' && result.operationId === item.id &&
               result.flightLegId === flightLegId && typeof result.revision === 'string' && result.revision) {
-            if (!_acknowledgeOutboxItem_(item, result)) break;
+            let acknowledged;
+            try {
+              acknowledged = item.method === 'createOfflineFlight'
+                ? await _acknowledgeOfflineCreation_(item, result) : _acknowledgeOutboxItem_(item, result);
+            } catch (error) {
+              console.warn('Creation receipt or baseline verification failed:', error);
+              acknowledged = false;
+            }
+            if (!acknowledged) {
+              _flightRecoveryMessage_('Committed receipt or flight baseline could not be verified and saved. The operation remains queued.');
+              blocked.add(_outboxMissionKey_(item));
+              continue;
+            }
             flightSyncRetryCount = 0;
             committed = true;
             continue;
@@ -27950,7 +28023,7 @@ function _rbcHandlePhotoFile(file) {
         'mba_flight_sync_baseline_v1:', 'mba_cache_tab2_fuel_leg_', 'mba_cache_tab2_leg_inputs_',
         'mba_cache_tab2_zero_oil_prompt_', 'mba_cache_wb_', 'mba_autolog_ldglog_', 'mba_lesson_eval_'];
       for (const prefix of prefixes) {
-        if (key.startsWith(prefix)) return key.slice(prefix.length).match(/^([A-Za-z0-9]+-\d+)/)?.[1] || '';
+        if (key.startsWith(prefix)) return key.slice(prefix.length).match(/^((?:OFL\d{6}-(?:[a-f0-9]{32}|\d{5})|[A-Za-z0-9]+-\d+))(?=$|[-:_])/i)?.[1] || '';
       }
       return '';
     }
@@ -29405,8 +29478,9 @@ function _rbcHandlePhotoFile(file) {
       }
 
       window.runOrQueueServerAction({
-        method: 'saveMission',
-        args: [payload],
+        method: 'createOfflineFlight',
+        flightLegId: ids.flightLegId,
+        args: [{ mission: payload, acknowledgements: { license: ackLicense, duty: ackDuty, runwayAuthorization: ackAuth } }],
         label: 'Offline flight'
       }, {
         onSuccess: function() {

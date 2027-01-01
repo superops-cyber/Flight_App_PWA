@@ -29,9 +29,9 @@
       }
     }
     async function call(action, args) {
-      const methods = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'applyFlightSyncOperation', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification'];
+      const methods = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'applyFlightSyncOperation', 'createOfflineFlight', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification'];
       if (!methods.includes(action) || !Array.isArray(args)) throw error('Unsupported synchronization request.', 'request');
-      if (['applyFlightSyncOperation', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification'].includes(action) &&
+      if (['applyFlightSyncOperation', 'createOfflineFlight', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification'].includes(action) &&
           (!config.allowReplay || !readiness?.writesEnabled)) {
         throw error('Flight synchronization writes are disabled by the backend.', 'writes-disabled');
       }

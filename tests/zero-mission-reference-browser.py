@@ -102,6 +102,12 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
         ids.every(id => /^OFL261230-[a-f0-9]{32}$/.test(id.missionId) &&
           id.flightLegId === id.missionId + '-01');
     }""")
+    assert page.evaluate("""() => ['abcdef0123456789abcdef0123456789', '1234567890abcdef1234567890abcdef', '12345']
+      .every(suffix => ['mba_cache_mission_', 'mba_flight_sync_baseline_v1:', 'mba_autolog_ldglog_', 'mba_lesson_eval_'].every(prefix =>
+        ['-01', '_record', ''].every(ending =>
+          _missionLocalKey_(prefix + 'OFL261230-' + suffix + ending) === 'OFL261230-' + suffix))) &&
+      _missionLocalKey_('mba_autolog_ldglog_ADS26-001_ADS26-001-1') === 'ADS26-001' &&
+      _missionLocalKey_('mba_lesson_eval_ADS26-001_LESSON') === 'ADS26-001'""")
     page.locator("#flight-oauth-authorize").click()
     page.locator("#flight-oauth-authorize").click()
     page.wait_for_function("window.__PWA_FLIGHT_SYNC_READ_READY__ === true")
@@ -193,6 +199,11 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
         page.locator("label:has(#offflt_ack_" + ack + ") span").click()
     page.locator("#btn-offflt-save").click()
     page.wait_for_function("document.querySelector('[id^=\"row-OFL\"]') !== null", timeout=10000)
+    assert page.evaluate("""() => {
+      const item = getOutboxItems().find(item => item.method === 'createOfflineFlight');
+      return item && item.actorKey === 'fixture-actor' && item.args[0].mission.legs[0].flightLegId === item.flightLegId &&
+        Object.values(item.args[0].acknowledgements).every(value => value === true);
+    }""")
     row = page.locator("[id^='row-OFL']").first
     row.click()
     page.wait_for_function("!document.querySelector('#btnNext').disabled", timeout=10000)
@@ -304,6 +315,7 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
     page = context.pages[0]
     page.goto(URL, wait_until="domcontentloaded")
     page.wait_for_function("currentTab === 4 && window.performanceTab4 && window.performanceTab4.calcReference", timeout=10000)
+    assert page.evaluate("getOutboxItems().some(item => item.method === 'createOfflineFlight' && item.actorKey === 'fixture-actor')")
     page.locator("#step3").click()
     page.wait_for_function("currentTab === 3 && window.wbData && window.wbData.flightId", timeout=10000)
     assert page.evaluate("window.wbData.seats['Pilot Seat'].passenger.name") == "Instructor Three"
@@ -391,6 +403,53 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
       }
     }""")
     print("PASS: solo offline flight reaches performance without a scheduled mission")
+    context.set_offline(False)
+    result = page.evaluate("""async () => {
+      const calls = [], creations = {}, revisions = {};
+      let loseResponse = true;
+      window.__PWA_FLIGHT_SYNC_READY__ = true;
+      window.__PWA_HTTP_TRANSPORT__ = async (method, args) => {
+        const op = args[0];
+        calls.push({ method, op: structuredClone(op) });
+        if (method === 'createOfflineFlight') {
+          const saved = creations[op.id] || (creations[op.id] = {
+            status:'persisted', operationId:op.id, flightLegId:op.flightLegId,
+            missionId:_missionIdFromLegId_(op.flightLegId), missionCreationId:'creation-' + op.id,
+            revision:'creation:fixture'
+          });
+          if (loseResponse) { loseResponse = false; throw new Error('Lost committed response'); }
+          return saved;
+        }
+        if (method === 'reconcileFlightSyncOperation') return creations[op.id];
+        if (method === 'getFlightSyncBaseline') {
+          const creation = Object.values(creations).find(item => item.flightLegId === op);
+          revisions[op] = 'baseline-' + op;
+          return { flightLegId:op, actorKey:'fixture-actor', missionCreationId:creation.missionCreationId, revision:revisions[op] };
+        }
+        if (method === 'applyFlightSyncOperation') {
+          const creation = Object.values(creations).find(item => item.flightLegId === op.flightLegId);
+          if (!creation || op.missionCreationId !== creation.missionCreationId || op.revision !== revisions[op.flightLegId])
+            throw new Error('Flight operation preceded its verified baseline');
+          revisions[op.flightLegId] += '-next';
+          return { status:'persisted', operationId:op.id, flightLegId:op.flightLegId, revision:revisions[op.flightLegId] };
+        }
+        throw new Error('Unexpected mocked action ' + method);
+      };
+      _refreshFlightSyncReview_ = async () => {};
+      _refreshAircraftAfterSync_ = async () => {};
+      processPendingFlightNotifications = async () => {};
+      await processOutboxQueue();
+      await processOutboxQueue();
+      return { calls, remaining:getOutboxItems() };
+    }""")
+    creates = [call for call in result["calls"] if call["method"] == "createOfflineFlight"]
+    assert len(creates) == 3
+    assert creates[0]["op"]["id"] == creates[-1]["op"]["id"]
+    assert creates[0]["op"]["args"] == creates[-1]["op"]["args"]
+    assert any(call["method"] == "applyFlightSyncOperation" and call["op"]["method"] == "saveMissionToLog" for call in result["calls"])
+    assert any(call["method"] == "applyFlightSyncOperation" and call["op"]["method"] == "saveWBToLog" for call in result["calls"])
+    assert len(result["remaining"]) == 1 and result["remaining"][0]["id"] == "conflict-operation"
+    print("PASS: mocked reconnect verifies creation receipts and replays briefing and W&B")
     context.close()
 
 print("PASS: zero missions, reference dropdowns, refresh and offline browser restart")
