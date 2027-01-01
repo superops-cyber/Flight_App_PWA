@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
      tempfile.TemporaryDirectory(prefix="flightapp-completed-backend-") as backend_dir, sync_playwright() as pw:
     fixture_script = str(Path(__file__).with_name("offline-lifecycle-audit.test.cjs"))
     subprocess.run(["node", fixture_script, "--completed-init", backend_dir], check=True, capture_output=True)
-    sync_state = {"enabled": False, "lost": False, "calls": []}
+    sync_state = {"enabled": False, "lost": False, "calls": [], "tool_calls": [], "tool_receipts": {}, "tool_lost": False}
     context = pw.chromium.launch_persistent_context(profile, channel="msedge", headless=True)
     context.add_init_script("""
       window.google = {accounts:{oauth2:{
@@ -95,12 +95,32 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
         action, args = route.request.post_data_json["parameters"]
         if action == "flightSyncReady":
             result = {"authenticated": True, "protocol": 1, "actorKey": actor_key,
-                      "writesEnabled": sync_state["enabled"], "capabilities": {"completedOfflineFlight": 1}}
+                      "writesEnabled": sync_state["enabled"], "toolSyncWritesEnabled": sync_state["enabled"],
+                      "capabilities": {"completedOfflineFlight": 1, "toolSync": 1, "toolPassenger": 1}}
         elif action == "exportOfflineMissionPackage":
             result = transfer
         elif action == "getFlightSyncReview":
             result = []
+        elif action in ["applyToolSyncOperation", "reconcileToolSyncOperation"]:
+            op = args[0]
+            sync_state["tool_calls"].append({"action": action, "operation": op})
+            assert op["method"] == "savePassengerToDB" and op["actorKey"] == actor_key
+            previous = sync_state["tool_receipts"].get(op["id"])
+            if previous is not None:
+                assert previous == op
+            elif action == "applyToolSyncOperation":
+                sync_state["tool_receipts"][op["id"]] = op
+            else:
+                raise AssertionError("Receipt verification before registration")
+            if action == "applyToolSyncOperation" and not sync_state["tool_lost"]:
+                sync_state["tool_lost"] = True
+                result = {"status": "retry", "error": "simulated lost committed response"}
+            else:
+                result = {"status": "persisted", "operationId": op["id"], "revision": "tool:fixture"}
         elif action in ["submitCompletedOfflineFlight", "reconcileFlightSyncOperation"]:
+            occupant = args[0]["args"][0]["wb"]["seats"].get("Copilot Seat", {}).get("passenger") or {}
+            if action == "submitCompletedOfflineFlight" and occupant.get("name") == "Maria Teste":
+                assert sync_state["tool_calls"][-1]["action"] == "reconcileToolSyncOperation"
             sync_state["calls"].append({"action": action, "operation": args[0]})
             lose = action == "submitCompletedOfflineFlight" and not sync_state["lost"]
             if lose:
@@ -369,6 +389,15 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
     page.wait_for_function("currentTab === 3 && window.wbData && window.wbData.aircraft === 'PT-TWO'", timeout=10000)
     assert page.evaluate("window.wbData.seats['Pilot Seat'].passenger.name") == "Instructor Three"
     assert page.evaluate("window.wbData.seats['Copilot Seat'].passenger") is None
+    page.evaluate("""() => {
+      openPaxModal();
+      document.getElementById('pax_name').value = 'Maria Teste';
+      document.getElementById('pax_weight').value = '67';
+      document.getElementById('pax_id_type').value = 'CPF';
+      document.getElementById('pax_id_num').value = '123456';
+      saveNewPax();
+    }""")
+    assert page.evaluate("currentTab === 3")
     assert page.evaluate("""() => {
       const refs = _offlinePackageSnapshot.pack.references;
       const row = refs.aircraftRecords['PT-TWO'];
@@ -403,7 +432,18 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
         window.flightAppAlert = originalAlert;
       }
     }""")
+    page.evaluate("""() => {
+      refreshOfflineLoadTools();
+      const select = document.getElementById('wb-add-pax-select');
+      select.value = [...select.options].find(option => option.dataset.wbName === 'Maria Teste').value;
+      addOfflinePaxToWb();
+      changeSeatStatus('Copilot Seat', 'installed');
+      assignPassengerToSeat('Copilot Seat', 'Maria Teste');
+    }""")
+    assert page.evaluate("window.wbData.seats['Copilot Seat'].passenger.toolRegistrationId.startsWith('tool_')")
+    assert not page.evaluate("window.wbData.seats['Copilot Seat'].passenger.verified")
     page.locator("[id='verify-btn-Pilot Seat']").click()
+    page.locator("[id='verify-btn-Copilot Seat']").click()
     page.locator("#btnNext").click()
     page.wait_for_function("currentTab === 4 && window.performanceTab4 && window.performanceTab4.aircraftReg === 'PT-TWO'", timeout=10000)
     assert page.evaluate("window.performanceTab4.calcReference.baseRows.length") > 0
@@ -468,6 +508,7 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
           await _loadOfflinePackageReadiness_(true);
         }""", transfer)
         assert page.evaluate("localStorage.getItem('mba_outbox_v1')") == saved_queue
+        assert page.evaluate("window.getLocalToolPassengers().some(p => p.name === 'Maria Teste' && p.toolRegistrationStatus === 'local')")
     context.set_offline(True)
     page.locator("#perf-runway").select_option(index=1)
     page.locator("#perf-flaps").select_option(index=1)
@@ -527,6 +568,7 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
     page.goto(URL, wait_until="domcontentloaded")
     page.wait_for_function("getOutboxItems().some(item => item.method === 'submitCompletedOfflineFlight')")
     queued_before_sync = page.evaluate("getOutboxItems().find(item => item.method === 'submitCompletedOfflineFlight')")
+    assert len(queued_before_sync["passengerRegistrationIds"]) == 1
     sync_state["enabled"] = True
     context.set_offline(False)
     page.locator("#flight-oauth-authorize").click()
@@ -564,6 +606,10 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
     assert load["offlineFlight"]["acknowledgements"] == body["acknowledgements"]
     assert load["offlineFlight"]["recordedOperations"] == body["recordedOperations"]
     assert sync_state["calls"][0]["operation"] == sync_state["calls"][1]["operation"]
+    assert [call["action"] for call in sync_state["tool_calls"]] == [
+        "applyToolSyncOperation", "applyToolSyncOperation", "reconcileToolSyncOperation"]
+    assert sync_state["tool_calls"][0]["operation"] == sync_state["tool_calls"][1]["operation"]
+    assert len(sync_state["tool_receipts"]) == 1
     print("PASS: restarted solo flight retries a lost commit against real backend; Dispatch stays empty")
     context.set_offline(True)
     page.wait_for_function("document.querySelector('[id^=\"row-OFL\"]') !== null", timeout=10000)

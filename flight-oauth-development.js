@@ -28,6 +28,7 @@
     window.__PWA_FLIGHT_SYNC_READY__ = Boolean(value.authenticated && value.readiness?.writesEnabled);
     window.__PWA_TOOL_SYNC_READY__ = Boolean(value.authenticated && value.readiness?.capabilities?.toolSync === 1 &&
       value.readiness?.toolSyncWritesEnabled === true);
+    window.__PWA_TOOL_PASSENGER_CAPABILITY__ = value.readiness?.capabilities?.toolPassenger === 1;
     recheck.disabled = !value.authenticated || !navigator.onLine;
     window.dispatchEvent(new Event('pwa-flight-sync-state'));
     if (window.__PWA_TOOL_SYNC_READY__) window.dispatchEvent(new Event('pwa-tool-sync-ready'));

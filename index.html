@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.01.1 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.01.2 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -4056,14 +4056,24 @@ function wbReadCachedDropdownData_() {
 function wbDropdownSource_() {
   const live = (window.appData && typeof window.appData === 'object') ? window.appData : {};
   const cached = wbReadCachedDropdownData_();
+  const packageActor = window.__PWA_TOOL_PACKAGE_ACTOR__?.() || '';
+  const currentActor = window.__PWA_OAUTH_ACTOR_KEY__?.() || '';
+  const referenceAllowed = !!packageActor && (!currentActor || currentActor === packageActor);
+  let localPassengers = [];
+  try { localPassengers = window.getLocalToolPassengers?.() || []; }
+  catch (error) { console.warn('Passageiros locais indisponíveis:', error.message); }
   return {
-    passengers: Array.isArray(live.passengers) && live.passengers.length ? live.passengers : (Array.isArray(cached.passengers) ? cached.passengers : []),
+    passengers: (referenceAllowed && Array.isArray(_offlinePackageSnapshot?.pack?.references?.startup?.passengers)
+      ? _offlinePackageSnapshot.pack.references.startup.passengers : []).concat(localPassengers),
     funds: Array.isArray(live.funds) && live.funds.length ? live.funds : (Array.isArray(cached.funds) ? cached.funds : []),
     rates: Array.isArray(live.rates) && live.rates.length ? live.rates : (Array.isArray(cached.rates) ? cached.rates : [])
   };
 }
 
 function wbMissionPassengers_() {
+  const packageActor = window.__PWA_TOOL_PACKAGE_ACTOR__?.() || '';
+  const currentActor = window.__PWA_OAUTH_ACTOR_KEY__?.() || '';
+  if (packageActor && currentActor && packageActor !== currentActor) return [];
   const mission = (window.currentBriefingMission && Array.isArray(window.currentBriefingMission.legs)) ? window.currentBriefingMission : wbReadCachedMissionByFlightId_(window.wbData && window.wbData.flightId);
   const seen = {};
   const list = [];
@@ -4076,7 +4086,8 @@ function wbMissionPassengers_() {
       seen[name.toUpperCase()] = true;
       list.push({
         name: name,
-        weight: wbNum_(p && (p.actualWeight != null ? p.actualWeight : p.weight), 80),
+        weight: wbNum_(p && (p.actualWeight != null ? p.actualWeight : p.weight), 0),
+        toolRegistrationId: String(p && p.toolRegistrationId || ''),
         fund: String(p && p.fund || ''),
         chargeRate: String(p && p.chargeRate || '')
       });
@@ -4415,7 +4426,8 @@ function wbBuildPaxForSync_() {
       category: String(passenger.category || ''),
       chargeRate: String(passenger.chargeRate || ''),
       chargedAmount: wbNum_(passenger.chargedAmount, 0),
-      phone: String(passenger.phone || '')
+      phone: String(passenger.phone || ''),
+      toolRegistrationId: String(passenger.toolRegistrationId || '')
     };
   });
 
@@ -4431,7 +4443,8 @@ function wbBuildPaxForSync_() {
       category: String(passenger.category || ''),
       chargeRate: String(passenger.chargeRate || ''),
       chargedAmount: wbNum_(passenger.chargedAmount, 0),
-      phone: String(passenger.phone || '')
+      phone: String(passenger.phone || ''),
+      toolRegistrationId: String(passenger.toolRegistrationId || '')
     };
   });
 
@@ -4893,21 +4906,23 @@ window.refreshOfflineLoadTools = function() {
 
   const source = wbDropdownSource_();
   const passengers = (Array.isArray(source.passengers) ? source.passengers.slice() : []).concat(wbMissionPassengers_());
-  const seenPax = {};
-  const dedupedPassengers = passengers.filter(function(p) {
-    const name = wbNormName_(p && p.name).toUpperCase();
-    if (!name || seenPax[name]) return false;
-    seenPax[name] = true;
-    return true;
-  });
+  const dedupedPassengers = passengers.filter(p => wbNormName_(p && p.name));
   dedupedPassengers.sort(function(a, b) {
     return String(a && a.name || '').localeCompare(String(b && b.name || ''));
   });
-  paxSelect.innerHTML = '<option value="">Select Passenger</option>' + dedupedPassengers.map(function(p) {
+  paxSelect.replaceChildren(new Option('Select Passenger', ''));
+  dedupedPassengers.forEach(function(p, index) {
     const name = wbNormName_(p && p.name);
-    const weight = wbNum_(p && p.weight, 80);
-    return `<option value="${name}" data-wb-weight="${weight}">${name} (${Math.round(weight)}kg)</option>`;
-  }).join('');
+    const weight = Number(p && p.weight);
+    const valid = Number.isFinite(weight) && weight > 0;
+    const status = p.toolRegistrationStatus === 'confirmed' ? 'confirmado' :
+      p.toolRegistrationStatus === 'review' ? 'revisão' : p.toolRegistrationStatus === 'local' ? 'local' : 'referência';
+    const option = new Option(name + ' (' + (valid ? weight + ' kg' : 'peso não informado') + ', ' + status + ')', String(index + 1));
+    option.dataset.wbName = name;
+    option.dataset.wbWeight = valid ? String(weight) : '';
+    option.dataset.registrationId = p.toolRegistrationId || '';
+    paxSelect.add(option);
+  });
 
   const funds = Array.isArray(source.funds) ? source.funds : [];
   const fundHtml = '<option value="">No Fund</option>' + funds.map(function(f) {
@@ -4943,8 +4958,8 @@ window.toggleOfflineFreightTools = function() {
 
 window.addOfflinePaxToWb = function() {
   const paxSelectEl = document.getElementById('wb-add-pax-select');
-  const name = wbNormName_((paxSelectEl || {}).value);
   const selectedOpt = paxSelectEl && paxSelectEl.selectedOptions ? paxSelectEl.selectedOptions[0] : null;
+  const name = wbNormName_(selectedOpt && selectedOpt.dataset.wbName);
   const weight = wbNum_(selectedOpt && selectedOpt.getAttribute('data-wb-weight'), 0);
   const cargo = Math.max(0, wbNum_((document.getElementById('wb-add-pax-cargo') || {}).value, 0));
   const fund = String((document.getElementById('wb-add-pax-fund') || {}).value || '').trim();
@@ -4974,6 +4989,7 @@ window.addOfflinePaxToWb = function() {
     chargedAmount: 0,
     verified: false
   };
+  if (selectedOpt?.dataset.registrationId) passenger.toolRegistrationId = selectedOpt.dataset.registrationId;
 
   if (!Array.isArray(window.wbData.waitingPassengers)) window.wbData.waitingPassengers = [];
   window.wbData.waitingPassengers.push(passenger);
@@ -25123,22 +25139,24 @@ function _rbcHandlePhotoFile(file) {
 
 <div id="modalPax" class="modal">
   <div class="modal-content">
-    <h5 style="color: #0b5394; font-weight: bold;">Add New Passenger</h5>
+    <h5 style="color: #0b5394; font-weight: bold;">Cadastrar passageiro</h5>
     <div class="row">
-      <div class="input-field col s12"><input id="pax_name" type="text"><label>Passenger Name</label></div>
-      <div class="input-field col s6"><input id="pax_id_type" type="text" placeholder="CPF/Passport"><label>ID Type</label></div>
-      <div class="input-field col s6"><input id="pax_id_num" type="text"><label>ID Number</label></div>
-      <div class="input-field col s6"><input id="pax_weight" type="number" inputmode="decimal" step="0.1"><label>Weight (kg)</label></div>
-      <div class="input-field col s12"><input id="pax_dob" type="date"><label class="active">Date of Birth</label></div>
+      <div class="input-field col s12"><input id="pax_name" type="text"><label>Nome do passageiro</label></div>
+      <div class="input-field col s6"><input id="pax_id_type" type="text" placeholder="CPF/Passaporte"><label>Tipo de documento</label></div>
+      <div class="input-field col s6"><input id="pax_id_num" type="text"><label>Número do documento</label></div>
+      <div class="input-field col s6"><input id="pax_weight" type="number" inputmode="decimal" step="0.1"><label>Peso (kg)</label></div>
+      <div class="input-field col s12"><input id="pax_dob" type="date"><label class="active">Data de nascimento</label></div>
       <div class="input-field col s6">
+        <label class="active">Sexo</label>
         <select id="pax_gender" class="browser-default" style="margin-top: 5px; border: 1px solid #ddd;">
-          <option value="M">Male</option>
-          <option value="F">Female</option>
+          <option value="M">Masculino</option>
+          <option value="F">Feminino</option>
         </select>
       </div>
-      <div class="input-field col s12"><input id="pax_phone" type="text"><label>Phone</label></div>
+      <div class="input-field col s12"><input id="pax_phone" type="text"><label>Telefone</label></div>
     </div>
-    <button class="btn blue darken-3 w-100 btn-large" onclick="saveNewPax()">Save Passenger</button>
+    <p id="pax-sync-status" role="status"></p>
+    <button class="btn blue darken-3 w-100 btn-large" onclick="saveNewPax()">Salvar passageiro</button>
   </div>
 </div>
 
@@ -25341,7 +25359,7 @@ function _rbcHandlePhotoFile(file) {
     let _tab1AircraftCheck = null;
     let __tab1AcceptBusy = false;
     let _offlinePackageSnapshot = null;
-    window.__PWA_TOOL_PACKAGE_ACTOR__ = () => _offlinePackageSnapshot?.state === 'complete'
+    window.__PWA_TOOL_PACKAGE_ACTOR__ = () => (_offlinePackageSnapshot?.state === 'complete' || _offlinePackageSnapshot?.referenceReady)
       ? String(_offlinePackageSnapshot.pack?.syncActorKey || '') : '';
     let _offlinePackageRead = null;
     let _restoringFlightDraft = false;
@@ -25733,6 +25751,7 @@ function _rbcHandlePhotoFile(file) {
     let missionPrefetchInProgress = false;
     let missionPrefetchProgress = { total: 0, progress: 0 };
     let outboxSyncInProgress = false;
+    let passengerReceiptReplayRequested = false;
     const OUTBOX_MAX_ATTEMPTS = 5;
     const OFFLINE_CACHE_STALE_MS = 24 * 60 * 60 * 1000;
     const OFFLINE_ENVELOPE_STALE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -26713,6 +26732,7 @@ function _rbcHandlePhotoFile(file) {
         updateOutboxButtonState();
         await _refreshFlightSyncReview_();
         await _refreshAircraftAfterSync_();
+        _resumePassengerReceiptReplay_();
       }
     }
 
@@ -26839,6 +26859,9 @@ function _rbcHandlePhotoFile(file) {
           recordedOperations: local.concat(debriefItem).map(item => ({ id: item.id, method: item.method,
             args: item.args, queuedAt: item.queuedAt })) }],
         localCompletedSubmission: true, label: 'Completed Offline Flight',
+        passengerRegistrationIds: [...new Set(Object.values(wbItem.args[1].seats || {})
+          .map(seat => seat?.passenger?.toolRegistrationId)
+          .concat((wbItem.args[1].waitingPassengers || []).map(p => p?.toolRegistrationId)).filter(Boolean))],
         status: 'pending', attempts: 0, lastError: ''
       };
     }
@@ -27121,6 +27144,7 @@ function _rbcHandlePhotoFile(file) {
       } finally {
         outboxSyncInProgress = false;
         updateOutboxButtonState();
+        _resumePassengerReceiptReplay_();
       }
     }
 
@@ -27175,6 +27199,7 @@ function _rbcHandlePhotoFile(file) {
       } finally {
         outboxSyncInProgress = false;
         updateOutboxButtonState();
+        _resumePassengerReceiptReplay_();
       }
       if (window.__PWA_FLIGHT_SYNC_READY__) processOutboxQueue();
     }
@@ -27188,7 +27213,8 @@ function _rbcHandlePhotoFile(file) {
       try {
         while (window.__PWA_FLIGHT_SYNC_READY__) {
           const item = _outboxMissionHeads_(getOutboxItems()).find(entry =>
-            !blocked.has(_outboxMissionKey_(entry)) && _flightSyncEligible_(entry) && !['failed', 'conflict'].includes(entry.status));
+            !blocked.has(_outboxMissionKey_(entry)) && _flightSyncEligible_(entry) && !['failed', 'conflict'].includes(entry.status) &&
+            _passengerDependenciesReady_(entry));
           if (!item) break;
           const flightLegId = _flightSyncLegId_(item);
           if (/^OFL\d{6}-/i.test(flightLegId) && !item.sentAt) {
@@ -27253,7 +27279,30 @@ function _rbcHandlePhotoFile(file) {
         if (committed) _refreshFlightSyncReview_();
         if (typeof _refreshAircraftAfterSync_ === 'function') await _refreshAircraftAfterSync_();
         await processPendingFlightNotifications();
+        _resumePassengerReceiptReplay_();
       }
+    }
+
+    function _passengerDependenciesReady_(entry) {
+      if (entry.method !== 'submitCompletedOfflineFlight' || entry.passengerRegistrationIds === undefined) return true;
+      if (!Array.isArray(entry.passengerRegistrationIds)) {
+        _flightRecoveryMessage_('Passenger dependencies are invalid; the flight remains queued for review.');
+        return false;
+      }
+      if (!entry.passengerRegistrationIds.length) return true;
+      try {
+        return window.passengerDependenciesReady?.(entry) === true;
+      } catch (error) {
+        console.error('Passenger dependency verification failed:', error);
+        _flightRecoveryMessage_('Passenger registration receipts could not be checked; affected flights remain queued.');
+        return false;
+      }
+    }
+
+    function _resumePassengerReceiptReplay_() {
+      if (!passengerReceiptReplayRequested || outboxSyncInProgress || !window.__PWA_FLIGHT_SYNC_READY__) return;
+      passengerReceiptReplayRequested = false;
+      processOutboxQueue();
     }
 
     function _markAircraftRefreshRequired_(operationId) {
@@ -27288,6 +27337,10 @@ function _rbcHandlePhotoFile(file) {
       _refreshFlightSyncReview_();
       _captureFlightSyncBaselines_(window.currentBriefingMission);
       processOutboxQueue();
+    });
+    window.addEventListener('pwa-tool-receipt-verified', function() {
+      passengerReceiptReplayRequested = true;
+      _resumePassengerReceiptReplay_();
     });
     window.addEventListener('pwa-flight-sync-state', updateOutboxButtonState);
     window.addEventListener('pwa-flight-sync-state', _renderDownloadedPackageReadiness_);
@@ -31430,6 +31483,18 @@ async function readOfflineMissionPackage_() {
 
     // Passenger Logic
     function openPaxModal() {
+      const status = document.getElementById('pax-sync-status');
+      try {
+        const passengers = window.getLocalToolPassengers();
+        const pending = passengers.filter(p => p.toolRegistrationStatus === 'local').length;
+        const review = passengers.filter(p => p.toolRegistrationStatus === 'review').length;
+        const legacy = getOutboxItems().filter(item => item.method === 'savePassengerToDB').length;
+        status.textContent = pending + ' cadastro(s) local(is) aguardando sincronização; ' + review +
+          ' para revisão.' + (legacy ? ' ' + legacy + ' cadastro(s) antigos preservados para revisão.' : '');
+      } catch (error) {
+        console.warn('Estado dos passageiros indisponível:', error);
+        status.textContent = 'Não foi possível verificar os cadastros locais; dados preservados.';
+      }
       const elem = document.getElementById('modalPax');
       const instance = M.Modal.getInstance(elem) || M.Modal.init(elem);
       instance.open();
@@ -31496,7 +31561,7 @@ async function readOfflineMissionPackage_() {
         const ids = (appData.waypoints || []).map(w => String(w.wp_id || '').trim()).filter(Boolean).slice(0, 4);
         examples.textContent = ids.length ? 'Exemplos existentes: ' + ids.join(', ') : 'Nenhum waypoint disponível no pacote.';
       }
-      const legacy = getOutboxItems().filter(item => ['addWaypointToDatabase', 'addWaterRunwayToDatabase'].includes(item.method));
+      const legacy = getOutboxItems().filter(item => ['addWaypointToDatabase', 'addWaterRunwayToDatabase', 'savePassengerToDB'].includes(item.method));
       const status = document.getElementById('tool-sync-status');
       window.showToolSyncStatus();
       if (status && legacy.length) status.textContent += ' ' + legacy.length + ' cadastro(s) antigos preservados para revisão; não serão enviados automaticamente.';
@@ -31660,8 +31725,9 @@ async function readOfflineMissionPackage_() {
         phone: document.getElementById('pax_phone').value
       };
 
-      if (!data.name || !data.weight) {
-        M.toast({html: 'Name and Weight are required'});
+      data.name = data.name.trim();
+      if (!data.name || !String(data.weight).trim() || !Number.isFinite(Number(data.weight)) || Number(data.weight) <= 0) {
+        M.toast({html: 'Informe o nome e um peso válido maior que zero.', classes: 'orange'});
         return;
       }
 
@@ -31669,60 +31735,18 @@ async function readOfflineMissionPackage_() {
       const btn = document.querySelector('#modalPax button');
       if (btn) btn.disabled = true;
 
-      const onPaxDone = () => {
-          M.toast({html: 'Passenger Registered!'});
-
-          // Add to in-memory appData.passengers immediately so they're usable in pax dropdowns
-          if (!appData.passengers) appData.passengers = [];
-          appData.passengers.push({
-            name: data.name,
-            weight: parseFloat(data.weight) || 80,
-            gender: data.gender || 'U',
-            dob: data.dob || '',
-            phone: data.phone || ''
-          });
-          appData.passengers.sort((a, b) => String(a.name).localeCompare(String(b.name)));
-
-          // Persist the new passenger into the DROPDOWN_DATA cache so they survive an offline reload
-          try {
-            const cached = cacheGet(OFFLINE_CACHE_KEYS.DROPDOWN_DATA);
-            if (cached) {
-              cached.passengers = appData.passengers;
-              cacheSet(OFFLINE_CACHE_KEYS.DROPDOWN_DATA, cached);
-            }
-          } catch(e) { /* non-fatal */ }
-
-          // Close the modal
-          const paxModal = M.Modal.getInstance(document.getElementById('modalPax'));
-          if (paxModal) paxModal.close();
-
-          // Clear all inputs and re-enable button
-          document.querySelectorAll('#modalPax input').forEach(i => i.value = '');
-          if (btn) btn.disabled = false;
-
-          // Snap back to the Mission Dashboard
-          switchTab(1);
-      };
-
-      window.runOrQueueServerAction({
-        method: 'savePassengerToDB',
-        args: [data],
-        label: 'Passenger save'
-      }, {
-        onSuccess: (res) => {
-          if(res.success) {
-            onPaxDone();
-          } else {
-            M.toast({html: 'Error: ' + res.error});
-            if (btn) btn.disabled = false; // Re-enable so they can try to fix the error
-          }
-        },
-        onQueued: onPaxDone,
-        onFailure: function(err) {
-          M.toast({html: 'Error: ' + (err && err.message ? err.message : String(err || 'unknown'))});
-          if (btn) btn.disabled = false;
-        }
-      });
+      try {
+        window.enqueueToolAction('savePassengerToDB', data);
+        M.toast({html: 'Passageiro salvo neste dispositivo; aguardando sincronização.', classes: 'blue'});
+        const paxModal = M.Modal.getInstance(document.getElementById('modalPax'));
+        if (paxModal) paxModal.close();
+        document.querySelectorAll('#modalPax input').forEach(i => i.value = '');
+        if (typeof window.refreshOfflineLoadTools === 'function') window.refreshOfflineLoadTools();
+        if (currentTab !== 3) switchTab(1);
+      } catch (error) {
+        console.warn('Cadastro de passageiro não salvo:', error);
+        M.toast({html: 'Cadastro não salvo: ' + error.message, classes: 'red'});
+      } finally { if (btn) btn.disabled = false; }
     }
     function initiateBriefing(missionId) {
       if (missionId !== activeMission || _missionProgressBlock_()) return;

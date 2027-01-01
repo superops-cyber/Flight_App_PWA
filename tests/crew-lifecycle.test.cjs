@@ -254,6 +254,7 @@ test('verified historical aircraft-effect reconciliation refreshes authoritative
         effects: { items: [{ key: 'aircraft_tach', status: 'completed' }] } }
         : { status: 'verified', evidence: 'unchanged-evidence' };
     } });
+  c._resumePassengerReceiptReplay_ = () => {};
   vm.runInContext(extract('reconcileDeferredEffects'), c);
   await c.reconcileDeferredEffects();
   assert.deepEqual(calls, ['getFlightSyncReview', 'reconcileFlightSyncEffects',

@@ -65,6 +65,7 @@ function client(dir, options = {}) {
     _missionProgressBlock_: () => options.blocked ? 'Not ready' : '',
     checkMissionLegality: (id, done) => done(),
     OFFLINE_CACHE_KEYS: { OUTBOX: outbox }, OUTBOX_MAX_ATTEMPTS: 5, outboxSyncInProgress: false,
+    passengerReceiptReplayRequested: false,
     isServerAvailable: () => !!options.online, updateOutboxButtonState() {},
     isMissionCacheKey: () => false, pruneMissionCache() {}, console: { warn() {} },
     _tabCollectExtraState_: () => ({}), _tabRestoreExtraState_() {}, Event: class {},
@@ -95,7 +96,8 @@ function client(dir, options = {}) {
     '_syncCanonical_', '_syncRequestParts_', '_flightSyncWire_', '_acknowledgeOutboxItem_', '_acknowledgeOfflineCreation_',
     '_acknowledgeCompletedOfflineFlight_', '_buildCompletedOfflineSubmission_', 'reconcileOutboxReceipts',
     'retryFailedOutboxItems', 'executeServerMethod', 'enqueueOutboxAction', 'runOrQueueServerAction',
-    'processOutboxQueue', '_tabFieldStateKey_', '_tabCollectFieldState_', '_tabPersistFieldState_',
+    'processOutboxQueue', '_passengerDependenciesReady_', '_resumePassengerReceiptReplay_',
+    '_tabFieldStateKey_', '_tabCollectFieldState_', '_tabPersistFieldState_',
     '_tabRestoreFieldState_', '_isLegComplete_', '_firstPendingLeg_', 'getActiveLeg_',
     '_flightRecoveryMessage_', '_writeFlightLocal_', '_persistActiveFlight_', '_queuedLegActions_',
     '_pendingFlightLog_', '_resumeOfflineFlight_', 'switchTab'];
@@ -617,7 +619,8 @@ if (process.argv[2] === '--completed-init') {
       mission, acknowledgements: { license: true, duty: true, runwayAuthorization: true }
     }] });
     offline.queue('saveMissionToLog', { ...first, flightLegId: id });
-    offline.queue('saveWBToLog', id, { flightId: id, isSafe: true });
+    offline.queue('saveWBToLog', id, { flightId: id, isSafe: true,
+      seats: { passenger: { passenger: { name: 'Maria', toolRegistrationId: 'tool_fixture' } } } });
     offline.queue('releaseBrakes', { flightLegId: id, riskTotal: 7,
       runwaySnapshot: { takeoffRollM: 420 }, wbSnapshot: { weightKg: 950 } });
     offline.queue('saveTakeoffRollToLog', id, { distanceAtVrM: 390 });
@@ -636,6 +639,7 @@ if (process.argv[2] === '--completed-init') {
     assert.equal(submission.args[0].arrival.riskTotal, 9);
     assert.equal(submission.args[0].takeoffRoll.distanceAtVrM, 390);
     assert.equal(submission.args[0].recordedOperations.at(-1).method, 'recordDebriefLog');
+    assert.deepEqual(Array.from(submission.passengerRegistrationIds), ['tool_fixture']);
     let lost = true;
     const submit = async (method, args) => {
       requests.push({ method, op: structuredClone(args[0]) });
@@ -643,9 +647,15 @@ if (process.argv[2] === '--completed-init') {
       assert.ok(['submitCompletedOfflineFlight', 'reconcileFlightSyncOperation'].includes(method));
       return { status: 'persisted', operationId: submission.id, flightLegId: id, revision: 'completed:fixture' };
     };
-    await client(dir, { online: true, sync: true, capability: true, transport: submit }).context.processOutboxQueue();
+    const blocked = client(dir, { online: true, sync: true, capability: true, transport: submit });
+    blocked.context.window.passengerDependenciesReady = () => false;
+    await blocked.context.processOutboxQueue();
+    assert.equal(requests.length, 0);
+    blocked.context.window.passengerDependenciesReady = () => true;
+    await blocked.context.processOutboxQueue();
     assert.equal(offline.pending().find(item => item.id === submission.id).attempts, 1);
     const restarted = client(dir, { online: true, sync: true, capability: true, transport: submit });
+    restarted.context.window.passengerDependenciesReady = () => true;
     await restarted.context.processOutboxQueue();
     assert.deepEqual(requests[0].op, requests[1].op);
     assert.deepEqual(requests.map(request => request.method),

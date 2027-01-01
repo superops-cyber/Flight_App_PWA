@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   const key = 'mba_tool_sync_v1';
-  const methods = new Set(['addWaypointToDatabase', 'addWaterRunwayToDatabase']);
+  const methods = new Set(['addWaypointToDatabase', 'addWaterRunwayToDatabase', 'savePassengerToDB']);
   let running = false, retryTimer = null;
   function read() {
     const raw = localStorage.getItem(key);
@@ -64,20 +64,40 @@
     if (!methods.has(method)) throw new Error('Ferramenta não suportada.');
     const state = read(), binding = actor();
     const signature = JSON.stringify([method, payload]);
-    if (state.operations.some(item => JSON.stringify([item.method, item.args[0]]) === signature)) {
+    if (state.operations.some(item => item.actorKey === binding && JSON.stringify([item.method, item.args[0]]) === signature)) {
       throw new Error('Este cadastro já está pendente de sincronização ou revisão.');
     }
     if (method === 'addWaypointToDatabase' && state.operations.some(item =>
-      item.method === method && item.args[0].wp_id === payload.wp_id)) {
+      item.actorKey === binding && item.method === method && item.args[0].wp_id === payload.wp_id)) {
       throw new Error('Esta identificação já possui um cadastro pendente ou em revisão.');
     }
-    state.operations.push({ id: 'tool_' + crypto.randomUUID(), method, args: [payload],
+    const item = { id: 'tool_' + crypto.randomUUID(), method, args: [payload],
       flightLegId: '', actorKey: binding, queuedAt: new Date().toISOString(),
-      status: 'pending', attempts: 0 });
+      status: 'pending', attempts: 0 };
+    state.operations.push(item);
     write(state);
     restoreWaypoints();
     notify('Cadastro salvo neste dispositivo; aguardando sincronização.');
     process();
+    return item.id;
+  }
+  function passengers() {
+    const binding = actor(), state = read();
+    return state.operations.filter(item => item.method === 'savePassengerToDB' && item.actorKey === binding)
+      .map(item => ({ name: String(item.args[0].name || '').trim(), weight: Number(item.args[0].weight),
+        toolRegistrationId: item.id, toolRegistrationStatus: item.status === 'pending' ? 'local' : 'review' }))
+      .concat(state.receipts.map(entry => entry.operation).filter(item =>
+        item.method === 'savePassengerToDB' && item.actorKey === binding)
+        .map(item => ({ name: String(item.args[0].name || '').trim(), weight: Number(item.args[0].weight),
+          toolRegistrationId: item.id, toolRegistrationStatus: 'confirmed' })));
+  }
+  function passengerDependenciesReady(item) {
+    const needed = item?.passengerRegistrationIds;
+    if (!Array.isArray(needed) || !needed.length) return true;
+    const state = read();
+    return needed.every(id => state.receipts.some(entry => entry.operation?.id === id &&
+      entry.operation.method === 'savePassengerToDB' && entry.operation.actorKey === item.actorKey &&
+      entry.receipt?.status === 'persisted' && entry.receipt.operationId === id));
   }
   async function process() {
     if (running || !window.__PWA_TOOL_SYNC_READY__ || !navigator.onLine) return;
@@ -85,10 +105,14 @@
     try {
       for (;;) {
         const state = read();
-        const item = state.operations.find(entry => entry.status === 'pending');
-        if (!item) break;
-        if (item.actorKey !== window.__PWA_OAUTH_ACTOR_KEY__?.()) {
-          notify('Conta diferente do cadastro pendente; entre com a conta original.');
+        const currentActor = window.__PWA_OAUTH_ACTOR_KEY__?.();
+        const item = state.operations.find(entry => entry.status === 'pending' &&
+          entry.actorKey === currentActor &&
+          (entry.method !== 'savePassengerToDB' || window.__PWA_TOOL_PASSENGER_CAPABILITY__));
+        if (!item) {
+          if (state.operations.some(entry => entry.status === 'pending')) {
+            notify('Cadastros pendentes preservados: conta original ou suporte do backend necessário.');
+          }
           break;
         }
         if (!item.sentAt) {
@@ -111,6 +135,7 @@
             latest.operations = latest.operations.filter(entry => entry.id !== item.id);
             write(latest);
             notify('Cadastro sincronizado e recibo verificado.');
+            window.dispatchEvent?.(new Event('pwa-tool-receipt-verified'));
             continue;
           }
         } catch (error) {
@@ -139,6 +164,8 @@
   window.enqueueToolAction = enqueue;
   window.showToolSyncStatus = showStatus;
   window.restoreToolWaypoints = restoreWaypoints;
+  window.getLocalToolPassengers = passengers;
+  window.passengerDependenciesReady = passengerDependenciesReady;
   window.addEventListener('pwa-tool-sync-ready', process);
   window.addEventListener('online', process);
 })();

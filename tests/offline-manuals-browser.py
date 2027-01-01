@@ -67,7 +67,7 @@ class FixtureServer(http.server.SimpleHTTPRequestHandler):
         if self.path.split("?")[0] == "/service-worker.js":
             content = (root / "service-worker.js").read_text(encoding="utf-8")
             if mode["update"]:
-                content = content.replace("flightdeck-shell-v28", "flightdeck-shell-v29")
+                content = content.replace("flightdeck-shell-v29", "flightdeck-shell-v30")
             data = content.encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript")
@@ -127,13 +127,16 @@ with tempfile.TemporaryDirectory(prefix="flightapp-manuals-") as profile, sync_p
     context.route("https://www.googleapis.com/drive/v3/files/**", drive)
     page = context.pages[0]
     page.goto(url, wait_until="domcontentloaded")
-    page.wait_for_function("typeof openAircraftDocsModal === 'function'")
+    page.wait_for_function("typeof openAircraftDocsModal === 'function' && typeof window.offlineManuals?.open === 'function'")
     page.evaluate("navigator.serviceWorker.ready")
     page.wait_for_function("navigator.serviceWorker.controller")
     page.evaluate("""() => {
       localStorage.setItem('mba_cache_mission_OFL270101-12345', '{"fixture":"draft"}');
       localStorage.setItem('mba_outbox_v1', '[]');
-      localStorage.setItem('mba_tool_sync_v1', '{"operations":[],"receipts":[]}');
+      localStorage.setItem('mba_tool_sync_v1', JSON.stringify({operations:[{
+        id:'tool_update_fixture',method:'savePassengerToDB',args:[{name:'Fixture Passenger',weight:67}],
+        actorKey:'actor-a',status:'pending'
+      }],receipts:[]}));
       let cb;
       const oauth = {initTokenClient(config) {cb = config.callback; return {requestAccessToken() {}};},
         hasGrantedAllScopes() {return true;}};
@@ -203,7 +206,10 @@ with tempfile.TemporaryDirectory(prefix="flightapp-manuals-") as profile, sync_p
     assert Path(download.path()).read_bytes() == files["fixtureImageId789"]
     assert page.evaluate("localStorage.getItem('mba_cache_mission_OFL270101-12345')") == '{"fixture":"draft"}'
     assert page.evaluate("localStorage.getItem('mba_outbox_v1')") == "[]"
-    assert page.evaluate("localStorage.getItem('mba_tool_sync_v1')") == '{"operations":[],"receipts":[]}'
+    saved_tools = page.evaluate("JSON.parse(localStorage.getItem('mba_tool_sync_v1'))")
+    assert saved_tools["operations"][0]["id"] == "tool_update_fixture"
+    assert saved_tools["operations"][0]["args"][0]["name"] == "Fixture Passenger"
+    assert saved_tools["operations"][0]["status"] == "pending"
     context.close()
 server.shutdown()
 print("PASS: authenticated PDFs persist by account and reopen offline after failed refresh and restart")
