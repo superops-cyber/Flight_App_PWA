@@ -101,6 +101,25 @@ test('authenticated readiness permits replay only when backend writes are enable
   await assert.rejects(f.transport.call('createOfflineFlight', [{}]), error => error.kind === 'writes-disabled');
 });
 
+test('completed flight writes require the advertised backend capability', async () => {
+  const f = fixture();
+  f.respond({ status: 200, payload: { done: true, response: {
+    result: { authenticated: true, protocol: 1, actorKey: 'actor-fixture', writesEnabled: true }
+  } } });
+  f.grant(); await flush();
+  await assert.rejects(f.transport.call('submitCompletedOfflineFlight', [{ id: 'fixture' }]),
+    error => error.kind === 'unsupported-capability');
+  assert.equal(f.requests.length, 1);
+  f.respond({ status: 200, payload: { done: true, response: {
+    result: { authenticated: true, protocol: 1, actorKey: 'actor-fixture', writesEnabled: true,
+      capabilities: { completedOfflineFlight: 1 } }
+  } } });
+  await f.transport.checkReady();
+  f.respond({ status: 200, payload: { done: true, response: { result: { status: 'persisted' } } } });
+  assert.equal((await f.transport.call('submitCompletedOfflineFlight', [{ id: 'fixture' }])).status, 'persisted');
+  assert.equal(JSON.parse(f.requests.at(-1).options.body).parameters[0], 'submitCompletedOfflineFlight');
+});
+
 test('a rejected leg request does not disconnect unrelated authenticated requests', async () => {
   const f = fixture();
   f.respond({ status: 200, payload: { done: true, response: {

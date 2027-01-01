@@ -29,11 +29,14 @@
       }
     }
     async function call(action, args) {
-      const methods = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'applyFlightSyncOperation', 'createOfflineFlight', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification'];
+      const methods = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'applyFlightSyncOperation', 'createOfflineFlight', 'submitCompletedOfflineFlight', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification'];
       if (!methods.includes(action) || !Array.isArray(args)) throw error('Unsupported synchronization request.', 'request');
-      if (['applyFlightSyncOperation', 'createOfflineFlight', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification'].includes(action) &&
+      if (['applyFlightSyncOperation', 'createOfflineFlight', 'submitCompletedOfflineFlight', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification'].includes(action) &&
           (!config.allowReplay || !readiness?.writesEnabled)) {
         throw error('Flight synchronization writes are disabled by the backend.', 'writes-disabled');
+      }
+      if (action === 'submitCompletedOfflineFlight' && readiness?.capabilities?.completedOfflineFlight !== 1) {
+        throw error('Backend does not support completed Offline Flight submission. The flight remains on this device.', 'unsupported-capability');
       }
       usable();
       const attempt = generation;

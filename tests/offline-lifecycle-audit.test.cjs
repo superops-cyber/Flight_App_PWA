@@ -52,8 +52,9 @@ function client(dir, options = {}) {
   const context = {
     window: {}, activeMission: null, currentTab: 1, TAB_FIELD_STATE_PREFIX: 'mba_tab_field_state_v2',
     ACTIVE_FLIGHT_KEY: 'mba_active_flight_v1',
-    FLIGHT_SYNC_METHODS: new Set(['createOfflineFlight', 'saveMissionToLog', 'recordDebriefLog', 'recordArrivalOnBlocks', 'releaseBrakes',
-      'saveWBToLog', 'logFuelChange', 'submitRunwayApprovalRequest']),
+    FLIGHT_SYNC_METHODS: new Set(['localOfflineFlight', 'submitCompletedOfflineFlight', 'createOfflineFlight',
+      'saveMissionToLog', 'recordDebriefLog', 'recordArrivalOnBlocks', 'releaseBrakes',
+      'saveTakeoffRollToLog', 'saveWBToLog', 'logFuelChange', 'submitRunwayApprovalRequest']),
     crypto, navigator: { onLine: !!options.online },
     flightSyncCompleted: false, flightSyncRetryTimer: null, flightSyncRetryCount: 0,
     _refreshFlightSyncReview_() {},
@@ -90,8 +91,9 @@ function client(dir, options = {}) {
     storage.write({ ...storage.read(), ['mission:' + missionId]: JSON.stringify({ value: context.window.currentBriefingMission }) });
   }
   const names = ['cacheSet', 'cacheGet', 'getCacheEnvelope', 'getOutboxItems', 'setOutboxItems', 'getFailedOutboxCount',
-    '_flightSyncLegId_', '_flightSyncEligible_', '_missionIdFromLegId_', '_outboxMissionKey_', '_outboxMissionHeads_', '_flightSyncBaselineKey_',
-    '_syncCanonical_', '_syncRequestParts_', '_flightSyncWire_', '_acknowledgeOutboxItem_', '_acknowledgeOfflineCreation_', 'reconcileOutboxReceipts',
+    '_flightSyncLegId_', '_localFlightLegForAction_', '_flightSyncEligible_', '_missionIdFromLegId_', '_outboxMissionKey_', '_outboxMissionHeads_', '_flightSyncBaselineKey_',
+    '_syncCanonical_', '_syncRequestParts_', '_flightSyncWire_', '_acknowledgeOutboxItem_', '_acknowledgeOfflineCreation_',
+    '_acknowledgeCompletedOfflineFlight_', '_buildCompletedOfflineSubmission_', 'reconcileOutboxReceipts',
     'retryFailedOutboxItems', 'executeServerMethod', 'enqueueOutboxAction', 'runOrQueueServerAction',
     'processOutboxQueue', '_tabFieldStateKey_', '_tabCollectFieldState_', '_tabPersistFieldState_',
     '_tabRestoreFieldState_', '_isLegComplete_', '_firstPendingLeg_', 'getActiveLeg_',
@@ -101,6 +103,7 @@ function client(dir, options = {}) {
   vm.createContext(context);
   vm.runInContext(names.map(name => extract(html, name)).join('\n') + '\n' + selectLeg, context);
   context.window.__PWA_FLIGHT_SYNC_READY__ = !!options.sync;
+  context.window.__PWA_COMPLETED_FLIGHT_CAPABLE__ = () => !!options.capability;
   context.window.__PWA_HTTP_TRANSPORT__ = options.transport;
   if (options.send) {
     let success, failure;
@@ -158,10 +161,14 @@ function server(dir, enableSync = false) {
     getSheetId: () => 2, getDataRange: () => ({ getValues: () => store.read().dispatch })
   }, DB_Pilots: {
     getDataRange: () => ({ getValues: () => [
-      ['PILOT_NAME', 'PILOT_EMAIL', 'ACTIVE'],
-      ['Test Pilot', 'fixture@example.test', true],
-      ['Other Pilot', 'other@example.test', true]
+      ['PILOT_NAME', 'PILOT_EMAIL', 'ACTIVE', 'PERSON_TYPE', 'WEIGHT_KGS'],
+      ['Test Pilot', 'fixture@example.test', true, 'PILOT', 82],
+      ['Other Pilot', 'other@example.test', true, 'STUDENT', 68],
+      ['Instructor Three', 'instructor@example.org', true, 'PILOT', 75],
+      ['Student Two', 'student@example.org', true, 'STUDENT', 65]
     ] })
+  }, DB_Aircraft: {
+    getDataRange: () => ({ getValues: () => [['REGISTRATION'], ['PT-TEST'], ['PT-ONE'], ['PT-TWO']] })
   }, OFFLINE_SYNC_REVIEW: {
     getSheetId: () => 3, getDataRange: () => ({ getValues: () => store.read().review })
   } };
@@ -227,7 +234,7 @@ function server(dir, enableSync = false) {
     ['Backend_API.js', ['doPost']], ['Backend_OfflinePackage.js', ['_offlinePackageTable_']],
     ['Backend_Utils.js', ['getRequiredSheet_', '_toolsLoadStaffRows_', '_toolsLoadStaffRowsFromSpreadsheet_', '_toolsStaffRecordFromRow_',
       '_toolsHeaderIndexFromCandidates_', '_toolsNormHeader_', '_toolsTruthyFlag_', '_parseJsonLoose_',
-      '_flightCrewValidateBriefing_', '_flightCrewKey_', '_flightCrewSame_']],
+      '_flightCrewValidateBriefing_', '_flightCrewKey_', '_flightCrewSame_', '_flightCrewUnassigned_', '_flightCrewResolve_']],
     ['Backend_Other.js', ['_releaseBrakes_', '_recordAirborne_', '_recordLanded_', '_clearAutoLoggedLanded_',
       '_recordTouchAndGo_', '_saveTakeoffRollToLog_']]
   ]) {
@@ -260,7 +267,40 @@ function fixture(t) {
   return dir;
 }
 
-if (process.argv[2] !== '--fixture-child') {
+if (!['--fixture-child', '--completed-init', '--completed-request'].includes(process.argv[2])) {
+test('local offline mission caches are excluded from pruning', () => {
+  const data = new Map([
+    ['mba_cache_mission_OFL261220-abcdef0123456789abcdef0123456789', JSON.stringify({ savedAt: 1 })],
+    ['mba_cache_mission_ADS26-001', JSON.stringify({ savedAt: 2 })],
+    ['mba_cache_mission_ADS26-002', JSON.stringify({ savedAt: 3 })]
+  ]);
+  const localStorage = { get length() { return data.size; }, key: i => [...data.keys()][i],
+    getItem: key => data.get(key) || null, removeItem: key => data.delete(key) };
+  const context = vm.createContext({ localStorage, console, activeMission: null,
+    ACTIVE_FLIGHT_KEY: 'active', missionCacheKey: id => 'mba_cache_mission_' + id });
+  vm.runInContext(['getCacheEnvelope', 'isMissionCacheKey', 'listMissionCacheEntries', 'pruneMissionCache']
+    .map(name => extract(html, name)).join('\n'), context);
+  assert.equal(context.pruneMissionCache(1), 1);
+  assert.equal(data.has('mba_cache_mission_OFL261220-abcdef0123456789abcdef0123456789'), true);
+  assert.equal(data.has('mba_cache_mission_ADS26-002'), true);
+});
+
+test('local offline flight live position is never sent when online', () => {
+  let pushes = 0;
+  const runner = { withSuccessHandler() { return this; }, withFailureHandler() { return this; },
+    pushLivePosition() { pushes++; } };
+  const context = vm.createContext({ window: { enroute6: {
+    flightLegId: 'OFL261220-12345-01', lat: 1, lon: 2 }, currentBriefingMission: { acft: 'PT-TEST' } },
+    navigator: { onLine: true }, google: { script: { run: runner } }, Date, isFinite });
+  context.window.google = context.google;
+  vm.runInContext(extract(html, '_enrouteMaybePushLivePosition_'), context);
+  context._enrouteMaybePushLivePosition_();
+  assert.equal(pushes, 0);
+  context.window.enroute6.flightLegId = 'ADS26-001-1';
+  context._enrouteMaybePushLivePosition_();
+  assert.equal(pushes, 1);
+});
+
 test('notification endpoints require authenticated enabled synchronization on both transports', t => {
   const s = server(fixture(t));
   for (const action of ['deliverFlightNotification', 'resolveFlightNotification']) {
@@ -418,7 +458,18 @@ test('standalone spreadsheet probe refuses missing, duplicate or malformed LOG_F
 
 }
 
-if (process.argv[2] === '--fixture-child') {
+if (process.argv[2] === '--completed-init') {
+  const s = server(process.argv[3], true), state = s.store.read();
+  state.dispatch = state.dispatch.slice(0, 1);
+  s.store.write(state);
+  process.stdout.write('ready');
+} else if (process.argv[2] === '--completed-request') {
+  const s = server(process.argv[3], true), request = JSON.parse(fs.readFileSync(0, 'utf8'));
+  s.actAs('instructor@example.org');
+  if (request.loseResponse) s.failNextBatch('after');
+  try { process.stdout.write(JSON.stringify(s.transport(request.action, request.args))); }
+  catch (error) { process.stdout.write(JSON.stringify({ error: error.message })); }
+} else if (process.argv[2] === '--fixture-child') {
   const c = client(process.argv[3]);
   if (process.argv[4] === 'write') {
     c.context.activeMission = missionId;
@@ -534,6 +585,129 @@ if (process.argv[2] === '--fixture-child') {
     const connected = (transport = s.transport) => client(dir, { online: true, sync: true, transport });
     return { dir, s, offline, connected };
   }
+
+  test('local OFL queue remains untouched while scheduled flight operations replay', async t => {
+    const { offline, s, connected } = syncFixture(t);
+    const id = 'OFL261220-abcdef0123456789abcdef0123456789-01';
+    offline.context._offlinePackageSnapshot = { state: 'complete', pack: { syncActorKey: 'fixture-actor' } };
+    offline.context.runOrQueueServerAction({ method: 'createOfflineFlight', flightLegId: id,
+      args: [{ mission: { legs: [{ flightLegId: id }] }, acknowledgements: {
+        license: true, duty: true, runwayAuthorization: true } }] });
+    offline.queue('saveMissionToLog', { ...first, flightLegId: id });
+    const preserved = offline.pending();
+    offline.queue('saveMissionToLog', { ...first, startTach: 410.9 });
+    const dispatch = structuredClone(s.store.read().dispatch);
+    const calls = [];
+    const online = connected((action, args) => { calls.push(args[0]); return s.transport(action, args); });
+    await online.context.processOutboxQueue();
+    assert.deepEqual(online.pending(), preserved);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].flightLegId, A);
+    assert.deepEqual(s.store.read().dispatch, dispatch);
+    assert.equal(s.send('getFlightLogData', [A]).startTach, 410.9);
+  });
+
+  test('new OFL events remain local and completed payload survives lost response and restart', async t => {
+    const dir = fixture(t), id = 'OFL261220-abcdef0123456789abcdef0123456789-01';
+    const actorKey = 'fixture-actor', offline = client(dir);
+    offline.context._offlinePackageSnapshot = { state: 'complete', pack: { syncActorKey: actorKey } };
+    const mission = { date: '2026-12-20', acft: 'PT-TEST', pilot: 'Test Pilot', copilot: '',
+      legs: [{ flightLegId: id, waypoints: ['SBGR', 'SBRJ'] }] };
+    offline.context.runOrQueueServerAction({ method: 'localOfflineFlight', flightLegId: id, args: [{
+      mission, acknowledgements: { license: true, duty: true, runwayAuthorization: true }
+    }] });
+    offline.queue('saveMissionToLog', { ...first, flightLegId: id });
+    offline.queue('saveWBToLog', id, { flightId: id, isSafe: true });
+    offline.queue('releaseBrakes', { flightLegId: id, riskTotal: 7,
+      runwaySnapshot: { takeoffRollM: 420 }, wbSnapshot: { weightKg: 950 } });
+    offline.queue('saveTakeoffRollToLog', id, { distanceAtVrM: 390 });
+    const requests = [];
+    const transport = async (method, args) => { requests.push({ method, op: structuredClone(args[0]) }); throw Error('unexpected'); };
+    await client(dir, { online: true, sync: true, capability: true, transport }).context.processOutboxQueue();
+    assert.deepEqual(requests, []);
+    offline.queue('recordArrivalOnBlocks', { flightLegId: id, riskTotal: 9, arrivalJson: { runwayIdent: '27' } });
+    offline.context.localStorage.setItem('mba_tab_field_state_v2:' + id.slice(0, -3) + ':' + id + ':tab4',
+      JSON.stringify({ extra: { lastPerformanceResult: { success: true, blocking: false, takeoffRollM: 420, landingRollM: 350 } } }));
+    offline.queue('recordDebriefLog', { flightLegId: id, brakesRelease: '12:00', airborne: '12:05',
+      landed: '12:55', brakesApplied: '13:00', debriefAt: '2026-12-20T13:30:00.000Z' });
+    const submission = offline.pending().find(item => item.method === 'submitCompletedOfflineFlight');
+    assert.ok(submission);
+    assert.equal(submission.args[0].release.riskTotal, 7);
+    assert.equal(submission.args[0].arrival.riskTotal, 9);
+    assert.equal(submission.args[0].takeoffRoll.distanceAtVrM, 390);
+    assert.equal(submission.args[0].recordedOperations.at(-1).method, 'recordDebriefLog');
+    let lost = true;
+    const submit = async (method, args) => {
+      requests.push({ method, op: structuredClone(args[0]) });
+      if (method === 'submitCompletedOfflineFlight' && lost) { lost = false; throw Error('lost response'); }
+      assert.ok(['submitCompletedOfflineFlight', 'reconcileFlightSyncOperation'].includes(method));
+      return { status: 'persisted', operationId: submission.id, flightLegId: id, revision: 'completed:fixture' };
+    };
+    await client(dir, { online: true, sync: true, capability: true, transport: submit }).context.processOutboxQueue();
+    assert.equal(offline.pending().find(item => item.id === submission.id).attempts, 1);
+    const restarted = client(dir, { online: true, sync: true, capability: true, transport: submit });
+    await restarted.context.processOutboxQueue();
+    assert.deepEqual(requests[0].op, requests[1].op);
+    assert.deepEqual(requests.map(request => request.method),
+      ['submitCompletedOfflineFlight', 'submitCompletedOfflineFlight', 'reconcileFlightSyncOperation']);
+    assert.ok(!restarted.pending().some(item => item.id === submission.id));
+    assert.ok(restarted.pending().some(item => item.method === 'localOfflineFlight'));
+    assert.equal(restarted.context.getCacheEnvelope('mba_completed_offline_receipt_v1:' + id).receipt.revision, 'completed:fixture');
+  });
+
+  test('local completed solo and training submissions use the actual backend and recover a lost commit', async t => {
+    for (const training of [false, true]) {
+      const dir = fixture(t), s = server(dir, true), offline = client(dir);
+      const id = 'OFL261220-abcdef0123456789abcdef0123456789-01';
+      const actorKey = s.context._offlineSyncDigest_(['fixture', 'fixture@example.test']);
+      offline.context._offlinePackageSnapshot = { state: 'complete', pack: { syncActorKey: actorKey } };
+      const mission = { date: '2026-12-20', acft: 'PT-TEST', pilot: 'Test Pilot', copilot: training ? 'Other Pilot' : '',
+        legs: [{ flightLegId: id, waypoints: ['SBGR', 'SBRJ'] }] };
+      offline.context.runOrQueueServerAction({ method: 'localOfflineFlight', flightLegId: id, args: [{
+        mission, acknowledgements: { license: true, duty: true, runwayAuthorization: true }
+      }] });
+      offline.queue('saveMissionToLog', { flightLegId: id, date: mission.date, acft: mission.acft, pilot: mission.pilot,
+        copilot: mission.copilot, from: 'SBGR', to: 'SBRJ', startTach: 410, fuelTotal: 118,
+        actualLoadJSON: JSON.stringify({ pilot: mission.pilot, copilot: mission.copilot }) });
+      const wb = { flightId: id, isSafe: true, grossWeight: 950, cgPosition: 2.2, items: [],
+        crew: { pic: mission.pilot, copilot: mission.copilot, members: [
+          { name: mission.pilot, role: 'PIC' }, ...(training ? [{ name: mission.copilot, role: 'COPILOT' }] : [])
+        ] },
+        seats: { pilot: { status: 'installed', passenger: { name: mission.pilot, actualWeight: 82, verified: true } },
+          ...(training ? { copilot: { status: 'installed', passenger: { name: mission.copilot, actualWeight: 68, verified: true } } } : {}) } };
+      offline.queue('saveWBToLog', id, wb);
+      offline.queue('releaseBrakes', { flightLegId: id, riskTotal: 7,
+        runwaySnapshot: { runwayIdent: '09', takeoffRollM: 420 }, wbSnapshot: { weightKg: 950 } });
+      offline.queue('saveTakeoffRollToLog', id, { distanceAtVrM: 390, capturedAt: '2026-12-20T12:05:00.000Z' });
+      const calls = [], transport = async (action, args) => { calls.push(action); return s.transport(action, args); };
+      await client(dir, { online: true, sync: true, capability: true, transport }).context.processOutboxQueue();
+      assert.deepEqual(calls, []);
+      offline.queue('recordArrivalOnBlocks', { flightLegId: id, riskTotal: 9, arrivalJson: { runwayIdent: '27' } });
+      offline.context.localStorage.setItem('mba_tab_field_state_v2:' + id.slice(0, -3) + ':' + id + ':tab4',
+        JSON.stringify({ extra: { lastPerformanceResult: { success: true, blocking: false, takeoffRollM: 420, landingRollM: 350 } } }));
+      offline.queue('recordDebriefLog', { flightLegId: id, endTach: 411, fuelEnd: 78, fuelUsed: 40,
+        brakesRelease: '12:00', airborne: '12:05', landed: '12:55', brakesApplied: '13:00',
+        debriefAt: '2026-12-20T13:30:00.000Z', numLdgs: 1, landingLog: [{ icao: 'SBRJ', timeZ: '12:55' }] });
+      const before = s.store.read(), submission = offline.pending().find(item => item.method === 'submitCompletedOfflineFlight');
+      assert.ok(submission);
+      s.failNextBatch('after');
+      await client(dir, { online: true, sync: true, capability: true, transport }).context.processOutboxQueue();
+      assert.equal(s.store.read().log.length, 2);
+      assert.ok(offline.pending().some(item => item.id === submission.id));
+      const restarted = client(dir, { online: true, sync: true, capability: true, transport });
+      await restarted.context.processOutboxQueue();
+      assert.deepEqual(s.store.read().dispatch, before.dispatch);
+      assert.equal(s.store.read().log.length, 2);
+      const row = s.store.read().log[1], load = JSON.parse(row[18]);
+      assert.equal(row[16], 7); assert.equal(row[19], 9); assert.equal(row[24], 390);
+      assert.deepEqual(load.arrival, { runwayIdent: '27' });
+      assert.equal(load.wb.crew.copilot, mission.copilot);
+      assert.equal(load.offlineFlight.events.airborne, '12:05');
+      assert.ok(!restarted.pending().some(item => item.id === submission.id));
+      assert.deepEqual(calls, ['submitCompletedOfflineFlight', 'submitCompletedOfflineFlight', 'reconcileFlightSyncOperation']);
+      assert.deepEqual(s.effects, []);
+    }
+  });
 
   test('targeted development briefing recovery verifies fields and current revision without modifying receipts', t => {
     const dir = fixture(t), s = server(dir, true);
@@ -857,7 +1031,7 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(s.store.read().review.length, 3);
   });
 
-  test('offline creation receipt precedes real baseline and later flight operations after restart', async t => {
+  test('legacy creation and dependent operations remain queued across restart', async t => {
     const dir = fixture(t), id = 'OFL261220-abcdef0123456789abcdef0123456789-01';
     const actorKey = 'fixture-actor', creationId = 'server-creation-id', calls = [];
     const offline = client(dir);
@@ -887,15 +1061,11 @@ if (process.argv[2] === '--fixture-child') {
       return { status: 'persisted', operationId: args[0].id, flightLegId: id, revision };
     };
     await client(dir, { online: true, sync: true, transport }).context.processOutboxQueue();
-    assert.equal(offline.pending()[0].attempts, 1);
+    assert.equal(offline.pending()[0].attempts, 0);
     const restarted = client(dir, { online: true, sync: true, transport });
     await restarted.context.processOutboxQueue();
-    assert.deepEqual(restarted.pending(), []);
-    assert.deepEqual(calls[0].operation, calls[1].operation);
-    assert.deepEqual(calls.map(call => call.method), ['createOfflineFlight', 'createOfflineFlight',
-      'reconcileFlightSyncOperation', 'getFlightSyncBaseline', 'applyFlightSyncOperation', 'applyFlightSyncOperation']);
-    assert.equal(restarted.context.getCacheEnvelope('mba_offline_creation_receipt_v1:' + id).receipt.missionCreationId, creationId);
-    assert.equal(restarted.context.getCacheEnvelope(restarted.context._flightSyncBaselineKey_(id)).revision, revision);
+    assert.equal(restarted.pending().length, 3);
+    assert.deepEqual(calls, []);
   });
 
   test('creation never rewrites an already transmitted dependent operation', async t => {
@@ -1025,7 +1195,7 @@ if (process.argv[2] === '--fixture-child') {
     assert.equal(s.transport('flightSyncReady', []).authenticated, true);
     assert.equal(s.transport('getFlightLogData', [A]).startTach, first.startTach);
     assert.equal(s.transport('getFlightRouteData', [A]).from, '');
-    assert.match(s.post('initializeWB', [A]).error, /DB_Aircraft.*not found/);
+    assert.match(s.post('initializeWB', [A]).error, /REF_Airframes.*not found/);
     const { revision } = s.transport('getFlightSyncBaseline', [A]);
     const ack = s.transport('applyFlightSyncOperation', [{
       id: 'configured_sheet_operation', method: 'saveMissionToLog', flightLegId: A,

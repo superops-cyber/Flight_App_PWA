@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix="flightapp-sync-browser-") as directory,
     targeted = {**operation, "id": "outbox_e3dffe7a-a525-48bd-9c9c-f84a687cc6b5",
                 "flightLegId": "ADS26-003-2", "args": [{"flightLegId": "ADS26-003-2"}]}
     page.evaluate("""item => {
-      setOutboxItems([item,{...item,id:'outbox_successor_12345678',status:'pending'}]);
+      setOutboxItems([item,{...item,id:'outbox_successor_12345678',status:'pending',attempts:0}]);
       window.__PWA_FLIGHT_SYNC_READY__=true;
       window.recoveryCalls=[];
       window.__PWA_HTTP_TRANSPORT__=async (action,[request]) => {

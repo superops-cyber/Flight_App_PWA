@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.5 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.6 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -4365,6 +4365,7 @@ function wbPatchOutboxMission_(missionId, flightId, paxList) {
       const payload = args[0];
       if (!payload || typeof payload !== 'object') return;
       const legs = Array.isArray(payload.legs) ? payload.legs : [];
+      if (legs.some(leg => /^OFL\d{6}-/i.test(String(leg && leg.flightLegId || '')))) return;
       legs.forEach(function(leg) {
         const legFlightId = String(leg && leg.flightLegId || '').trim();
         const legMissionId = wbMissionIdFromFlightId_(legFlightId);
@@ -13383,6 +13384,7 @@ window.tab3ClearForNextLeg = function() {
   // Throttled live position push to backend (max once per 15 s, only when online)
   function _enrouteMaybePushLivePosition_() {
     var e = window.enroute6;
+    if (/^OFL\d{6}-/i.test(String(e.flightLegId || e.missionId || ''))) return;
     var now = Date.now();
     if (now - Number(e._lastLivePush || 0) < 15000) return;
     e._lastLivePush = now;
@@ -25342,7 +25344,7 @@ function _rbcHandlePhotoFile(file) {
     let _restoringFlightDraft = false;
     let _recoveredReleaseNeedsReview = '';
     const ACTIVE_FLIGHT_KEY = 'mba_active_flight_v1';
-    const FLIGHT_SYNC_METHODS = new Set(['createOfflineFlight', 'saveMissionToLog', 'saveWBToLog', 'releaseBrakes', 'recordAirborne',
+    const FLIGHT_SYNC_METHODS = new Set(['localOfflineFlight', 'submitCompletedOfflineFlight', 'createOfflineFlight', 'saveMissionToLog', 'saveWBToLog', 'releaseBrakes', 'recordAirborne',
       'recordLanded', 'clearAutoLoggedLanded', 'recordTouchAndGo', 'saveTakeoffRollToLog',
       'recordArrivalOnBlocks', 'recordDebriefLog', 'submitRunwayApprovalRequest', 'sendFlightFollowMessage',
       'sendEnroutePositionReport', 'sendDispatchEmail', 'logFuelChange']);
@@ -26430,7 +26432,7 @@ function _rbcHandlePhotoFile(file) {
 
     function pruneMissionCache(maxToKeep) {
       const limit = Math.max(0, Number(maxToKeep || 0));
-      const entries = listMissionCacheEntries();
+      const entries = listMissionCacheEntries().filter(entry => !/^mba_cache_mission_OFL\d{6}-/i.test(entry.key));
       if (entries.length <= limit) return 0;
 
       let removed = 0;
@@ -26486,7 +26488,22 @@ function _rbcHandlePhotoFile(file) {
         : String(first?.flightLegId || '');
     }
 
+    function _localFlightLegForAction_(action, items) {
+      const explicitLeg = _flightSyncLegId_(action);
+      if (explicitLeg) return explicitLeg;
+      const aircraft = String(action.args?.[2] || '').trim().toUpperCase();
+      if (action.method === 'logFuelChange' && aircraft && window.activeLegFlightId &&
+          aircraft === String(window.currentBriefingMission?.acft || '').trim().toUpperCase() &&
+          items.some(item => item.method === 'localOfflineFlight' && item.localOfflineOnly === true &&
+            _flightSyncLegId_(item) === window.activeLegFlightId)) return window.activeLegFlightId;
+      return '';
+    }
+
     function _flightSyncEligible_(item) {
+      if (/^OFL\d{6}-/i.test(String(_flightSyncLegId_(item) || ''))) {
+        return item.method === 'submitCompletedOfflineFlight' && item.localCompletedSubmission === true &&
+          typeof window.__PWA_COMPLETED_FLIGHT_CAPABLE__ === 'function' && window.__PWA_COMPLETED_FLIGHT_CAPABLE__();
+      }
       return FLIGHT_SYNC_METHODS.has(item.method) &&
         (!!_flightSyncLegId_(item) || item.method === 'logFuelChange');
     }
@@ -26506,6 +26523,7 @@ function _rbcHandlePhotoFile(file) {
     function _outboxMissionHeads_(items) {
       const seen = new Set();
       return items.filter(item => {
+        if (item.localOfflineOnly === true) return false;
         const key = _outboxMissionKey_(item);
         if (!key || seen.has(key)) return false;
         seen.add(key);
@@ -26783,6 +26801,45 @@ function _rbcHandlePhotoFile(file) {
         })[method].apply(google.script.run, Array.isArray(args) ? args : []);
     }
 
+    function _buildCompletedOfflineSubmission_(items, marker, debriefItem) {
+      const legId = marker.flightLegId;
+      const local = items.filter(item => _flightSyncLegId_(item) === legId);
+      if (!marker.actorKey || local.some(item => item.localOfflineOnly !== true ||
+          item.actorKey !== marker.actorKey || item.sentAt || Number(item.attempts || 0))) {
+        throw new Error('Offline flight has ambiguous or previously transmitted operations; preserve it for review.');
+      }
+      const last = method => local.filter(item => item.method === method).slice(-1)[0];
+      const briefingItem = last('saveMissionToLog'), wbItem = last('saveWBToLog');
+      const releaseItem = local.find(item => item.method === 'releaseBrakes' &&
+        item.args?.[0]?.runwaySnapshot && Object.keys(item.args[0].runwaySnapshot).length);
+      const arrivalItem = last('recordArrivalOnBlocks'), rollItem = last('saveTakeoffRollToLog');
+      const mission = marker.args?.[0]?.mission, ack = marker.args?.[0]?.acknowledgements;
+      const debrief = debriefItem.args?.[0];
+      const missionId = _missionIdFromLegId_(legId);
+      const savedTab = JSON.parse(localStorage.getItem(`${TAB_FIELD_STATE_PREFIX}:${missionId}:${legId}:tab4`) || 'null');
+      const result = savedTab?.extra?.lastPerformanceResult;
+      if (!mission || !ack || !briefingItem || !wbItem || !releaseItem || !arrivalItem || !debrief ||
+          !result || result.success !== true || result.blocking !== false) {
+        throw new Error('Required saved briefing, W&B, performance, release, arrival or debrief evidence is missing.');
+      }
+      const route = mission.legs?.[0]?.waypoints;
+      if (!Array.isArray(route) || route.length < 2) throw new Error('The saved Offline Flight route is missing.');
+      const events = { brakesRelease: debrief.brakesRelease, airborne: debrief.airborne,
+        landed: debrief.landed, brakesApplied: debrief.brakesApplied, debriefAt: debrief.debriefAt };
+      return {
+        id: 'outbox_' + crypto.randomUUID(), method: 'submitCompletedOfflineFlight',
+        flightLegId: legId, actorKey: marker.actorKey, queuedAt: new Date().toISOString(),
+        args: [{ mission: { ...mission, flightLegId: legId, route }, acknowledgements: ack,
+          briefing: briefingItem.args[0], wb: wbItem.args[1], performance: { flightId: legId, ...savedTab.extra },
+          release: releaseItem.args[0], arrival: arrivalItem.args[0], events, debrief,
+          ...(rollItem ? { takeoffRoll: rollItem.args[1] } : {}),
+          recordedOperations: local.concat(debriefItem).map(item => ({ id: item.id, method: item.method,
+            args: item.args, queuedAt: item.queuedAt })) }],
+        localCompletedSubmission: true, label: 'Completed Offline Flight',
+        status: 'pending', attempts: 0, lastError: ''
+      };
+    }
+
     function enqueueOutboxAction(action) {
       let items;
       try {
@@ -26795,8 +26852,10 @@ function _rbcHandlePhotoFile(file) {
         console.warn('Pending flight queue could not be read:', error);
         return false;
       }
-      const legId = _flightSyncLegId_(action);
+      const legId = _localFlightLegForAction_(action, items);
       const previous = items.find(item => FLIGHT_SYNC_METHODS.has(item.method) && _flightSyncLegId_(item) === legId);
+      const marker = items.find(item => item.method === 'localOfflineFlight' &&
+        item.localOfflineOnly === true && _flightSyncLegId_(item) === legId);
       const baseline = legId ? getCacheEnvelope(_flightSyncBaselineKey_(legId)) : null;
       const pack = _offlinePackageSnapshot?.state === 'complete' ? _offlinePackageSnapshot.pack : null;
       const leg = legId && pack ? _packageLegData_(legId) : null;
@@ -26807,28 +26866,43 @@ function _rbcHandlePhotoFile(file) {
         ? (packageBaseline && baseline?.packageRevision === packageBaseline.revision && baseline.actorKey === packageBaseline.actorKey
           ? baseline : packageBaseline)
         : baseline;
-      const binding = previous || currentBaseline || (action.method === 'createOfflineFlight'
+      const binding = previous || currentBaseline || (['createOfflineFlight', 'localOfflineFlight'].includes(action.method)
         ? { actorKey: pack?.syncActorKey || '' } : null) || (!legId && action.method === 'logFuelChange'
         ? { actorKey: pack?.syncActorKey || window.__PWA_OAUTH_ACTOR_KEY__?.() || '' } : null);
-      if (action.method === 'createOfflineFlight' && (!legId || !binding?.actorKey || previous || currentBaseline)) {
+      if (['createOfflineFlight', 'localOfflineFlight'].includes(action.method) && (!legId || !binding?.actorKey || previous || currentBaseline)) {
         _flightRecoveryMessage_('Offline flight creation requires an unambiguous downloaded account binding and a new flight identity.');
         return false;
       }
-      items.push({
+      const localOnly = action.method === 'localOfflineFlight' || !!marker;
+      if (marker && (items.some(item => item.method === 'submitCompletedOfflineFlight' && _flightSyncLegId_(item) === legId) ||
+          getCacheEnvelope('mba_completed_offline_receipt_v1:' + legId))) {
+        _flightRecoveryMessage_('This Offline Flight already has a completed submission. Its original evidence is preserved.');
+        return false;
+      }
+      const queued = {
         id: 'outbox_' + crypto.randomUUID(),
         method: String(action.method || '').trim(),
         args: Array.isArray(action.args) ? action.args : [],
         label: String(action.label || action.method || 'Action'),
         queuedAt: new Date().toISOString(),
-        status: 'pending',
+        status: localOnly ? 'local' : 'pending',
         attempts: 0,
         lastError: '',
         flightLegId: legId,
         missionCreationId: binding?.missionCreationId || '',
         actorKey: binding?.actorKey || '',
         revision: binding?.revision || '',
-        packageRevision: binding?.packageRevision || ''
-      });
+        packageRevision: binding?.packageRevision || '',
+        ...(localOnly ? { localOfflineOnly: true } : {})
+      };
+      if (marker && action.method === 'recordDebriefLog') {
+        try { items.push(queued, _buildCompletedOfflineSubmission_(items, marker, queued)); }
+        catch (error) {
+          console.warn('Completed Offline Flight could not be assembled:', error);
+          _flightRecoveryMessage_('Debrief not completed: ' + error.message);
+          return false;
+        }
+      } else items.push(queued);
       if (!setOutboxItems(items)) return false;
       updateOutboxButtonState();
       return true;
@@ -26847,12 +26921,17 @@ function _rbcHandlePhotoFile(file) {
           return false;
         }
         if (typeof h.onQueued === 'function') h.onQueued();
-        if (window.M) M.toast({ html: `${action.label || action.method} queued for sync`, classes: 'orange' });
+        const items = getOutboxItems();
+        const legId = _localFlightLegForAction_(action, items);
+        const localOnly = items.some(item => item.method === 'localOfflineFlight' && item.localOfflineOnly === true &&
+          _flightSyncLegId_(item) === legId);
+        if (window.M) M.toast({ html: localOnly ? `${action.label || action.method} saved locally`
+          : `${action.label || action.method} queued for sync`, classes: 'orange' });
         if (window.__PWA_FLIGHT_SYNC_READY__) processOutboxQueue();
         return true;
       };
       if (_restoringFlightDraft) return false;
-      if (FLIGHT_SYNC_METHODS.has(action.method)) return queueLocally();
+      if (FLIGHT_SYNC_METHODS.has(action.method) || /^OFL\d{6}-/i.test(String(_flightSyncLegId_(action) || ''))) return queueLocally();
       if (!isServerAvailable() || _isLocalFlightTest_()) {
         return queueLocally();
       }
@@ -26985,6 +27064,23 @@ function _rbcHandlePhotoFile(file) {
           ? { ...entry, missionCreationId: baseline.missionCreationId, revision: baseline.revision } : entry));
     }
 
+    async function _acknowledgeCompletedOfflineFlight_(item, result) {
+      const legId = _flightSyncLegId_(item);
+      if (result?.status !== 'persisted' || result.operationId !== item.id ||
+          result.flightLegId !== legId || !String(result.revision || '').startsWith('completed:')) return false;
+      const verified = await window.__PWA_HTTP_TRANSPORT__('reconcileFlightSyncOperation', [_flightSyncWire_(item)]);
+      if (verified?.status !== 'persisted' || verified.operationId !== item.id ||
+          verified.flightLegId !== legId || verified.revision !== result.revision) return false;
+      const latest = getOutboxItems(), queued = latest.find(entry => entry.id === item.id);
+      if (!queued || queued.actorKey !== item.actorKey ||
+          _syncCanonical_(_syncRequestParts_(queued)) !== _syncCanonical_(_syncRequestParts_(item))) return false;
+      const key = 'mba_completed_offline_receipt_v1:' + legId, existing = getCacheEnvelope(key);
+      if (existing && (_syncCanonical_(_syncRequestParts_(existing.operation)) !== _syncCanonical_(_syncRequestParts_(item)) ||
+          existing.operation.actorKey !== item.actorKey || existing.receipt.revision !== verified.revision)) return false;
+      if (!_writeFlightLocal_(key, { operation: item, receipt: verified }, 'completed offline flight receipt')) return false;
+      return setOutboxItems(latest.filter(entry => entry.id !== item.id));
+    }
+
     async function recoverLegacyBriefingReceipt() {
       if (!window.__PWA_FLIGHT_SYNC_READY__ || outboxSyncInProgress) {
         _flightRecoveryMessage_('Authenticate with development synchronization enabled before recovering this briefing.');
@@ -27054,7 +27150,8 @@ function _rbcHandlePhotoFile(file) {
             let acknowledged;
             try {
               acknowledged = item.method === 'createOfflineFlight'
-                ? await _acknowledgeOfflineCreation_(item, result) : _acknowledgeOutboxItem_(item, result);
+                ? await _acknowledgeOfflineCreation_(item, result) : item.method === 'submitCompletedOfflineFlight'
+                ? await _acknowledgeCompletedOfflineFlight_(item, result) : _acknowledgeOutboxItem_(item, result);
             } catch (error) {
               console.warn('Creation receipt or baseline verification failed:', error);
               acknowledged = false;
@@ -27099,7 +27196,8 @@ function _rbcHandlePhotoFile(file) {
           let result;
           try {
             result = await window.__PWA_HTTP_TRANSPORT__(
-              item.method === 'createOfflineFlight' ? 'createOfflineFlight' : 'applyFlightSyncOperation',
+              item.method === 'createOfflineFlight' ? 'createOfflineFlight' :
+                item.method === 'submitCompletedOfflineFlight' ? 'submitCompletedOfflineFlight' : 'applyFlightSyncOperation',
               [_flightSyncWire_(item)]);
           } catch (error) {
             if (error.authRequired) break;
@@ -27112,7 +27210,8 @@ function _rbcHandlePhotoFile(file) {
             let acknowledged;
             try {
               acknowledged = item.method === 'createOfflineFlight'
-                ? await _acknowledgeOfflineCreation_(item, result) : _acknowledgeOutboxItem_(item, result);
+                ? await _acknowledgeOfflineCreation_(item, result) : item.method === 'submitCompletedOfflineFlight'
+                ? await _acknowledgeCompletedOfflineFlight_(item, result) : _acknowledgeOutboxItem_(item, result);
             } catch (error) {
               console.warn('Creation receipt or baseline verification failed:', error);
               acknowledged = false;
@@ -28395,6 +28494,24 @@ function _rbcHandlePhotoFile(file) {
         return mission;
       };
 
+      const localDraft = getOutboxItems().find(item => item.method === 'localOfflineFlight' &&
+        item.localOfflineOnly === true && _missionIdFromLegId_(_flightSyncLegId_(item)) === id);
+      if (localDraft) {
+        const source = localDraft.args?.[0]?.mission;
+        const cached = cacheGet(missionCacheKey(id)) ||
+          (source && Array.isArray(source.legs) ? _offlineDraftMissionDetails_(source, id) : null);
+        if (!cached) {
+          if (typeof onFailure === 'function') onFailure(new Error('Local Offline Flight details are missing; saved operations remain on this device.'));
+          return;
+        }
+        normalizeMissionAircraftType_(cached);
+        window.currentBriefingMission = cached;
+        _activeLessonContext = _buildLessonContextFromMission_(cached);
+        renderLessonLinkBar_();
+        if (typeof onSuccess === 'function') onSuccess(cached);
+        return;
+      }
+
       if (isServerAvailable()) {
         google.script.run
           .withSuccessHandler(mission => {
@@ -29300,24 +29417,8 @@ function _rbcHandlePhotoFile(file) {
       return { missionId, flightLegId };
     }
 
-    function addDraftToLocalMissionCaches(payload, missionId) {
-      const list = cacheGet(OFFLINE_CACHE_KEYS.SCHEDULED_MISSIONS) || [];
-      const firstLeg = payload && payload.legs && payload.legs[0] ? payload.legs[0] : {};
-      const newItem = {
-        id: missionId,
-        date: payload.date,
-        acft: payload.acft,
-        pilot: payload.pilot,
-        from: firstLeg.from || '',
-        to: firstLeg.to || '',
-        status: 'DRAFT_OFFLINE'
-      };
-
-      const withoutSame = list.filter(m => String(m.id) !== String(missionId));
-      withoutSame.unshift(newItem);
-      cacheSet(OFFLINE_CACHE_KEYS.SCHEDULED_MISSIONS, withoutSame);
-
-      const missionDetails = {
+    function _offlineDraftMissionDetails_(payload, missionId) {
+      return {
         id: missionId,
         offlineLocalDraft: true,
         date: payload.date,
@@ -29357,7 +29458,10 @@ function _rbcHandlePhotoFile(file) {
           pax: Array.isArray(l.pax) ? l.pax : []
         }))
       };
-      cacheSet(missionCacheKey(missionId), missionDetails);
+    }
+
+    function addDraftToLocalMissionCaches(payload, missionId) {
+      return cacheSet(missionCacheKey(missionId), _offlineDraftMissionDetails_(payload, missionId));
     }
 
     function submitOfflineFlightDraft() {
@@ -29478,26 +29582,17 @@ function _rbcHandlePhotoFile(file) {
       }
 
       window.runOrQueueServerAction({
-        method: 'createOfflineFlight',
+        method: 'localOfflineFlight',
         flightLegId: ids.flightLegId,
         args: [{ mission: payload, acknowledgements: { license: ackLicense, duty: ackDuty, runwayAuthorization: ackAuth } }],
         label: 'Offline flight'
       }, {
-        onSuccess: function() {
-          addDraftToLocalMissionCaches(payload, ids.missionId);
-          renderMissionList();
-          M.toast({ html: 'Offline flight created', classes: 'green' });
-          const modal = M.Modal.getInstance(document.getElementById('modalOfflineFlight'));
-          if (modal) modal.close();
-          if (btn) {
-            btn.disabled = false;
-            btn.textContent = 'QUEUE OFFLINE FLIGHT';
-          }
-        },
         onQueued: function() {
-          addDraftToLocalMissionCaches(payload, ids.missionId);
+          const cached = addDraftToLocalMissionCaches(payload, ids.missionId);
           renderMissionList();
-          M.toast({ html: 'Offline flight queued for sync', classes: 'orange' });
+          M.toast({ html: cached ? 'Offline flight saved on this device'
+            : 'Offline flight retained locally, but mission cache could not be saved. Check device storage.',
+            classes: cached ? 'orange' : 'red' });
           const modal = M.Modal.getInstance(document.getElementById('modalOfflineFlight'));
           if (modal) modal.close();
           if (btn) {
@@ -30737,6 +30832,17 @@ async function readOfflineMissionPackage_() {
     function renderMissionList() {
       const render = function(missions) {
         const container = document.getElementById('mission-list-container');
+        const localMissions = getOutboxItems().filter(item => item.method === 'localOfflineFlight' &&
+          item.localOfflineOnly === true).map(function(item) {
+            const mission = item.args?.[0]?.mission || {}, leg = mission.legs?.[0] || {};
+            const completed = getOutboxItems().some(entry => entry.method === 'recordDebriefLog' &&
+              entry.localOfflineOnly === true && _flightSyncLegId_(entry) === item.flightLegId);
+            return { id: _missionIdFromLegId_(item.flightLegId), date: mission.date, acft: mission.acft,
+              pilot: mission.pilot, copilot: mission.copilot, from: leg.from, to: leg.to,
+              status: completed ? 'COMPLETE' : 'DRAFT_OFFLINE' };
+          }).reverse();
+        missions = (Array.isArray(missions) ? missions : []).filter(summary =>
+          !localMissions.some(local => local.id === summary.id)).concat(localMissions);
         if (!isServerAvailable() && _offlinePackageSnapshot?.state === 'complete' && Array.isArray(missions)) {
           missions = missions.map(function(summary) {
             const entry = _packageMissionEntry_(summary.id);
@@ -30854,7 +30960,7 @@ async function readOfflineMissionPackage_() {
 
           const combined = cachedMissions.concat(summaries.filter(summary =>
             !cachedMissions.some(cached => cached.id === summary.id)));
-          if (combined.length) {
+          if (combined.length || getOutboxItems().some(item => item.method === 'localOfflineFlight' && item.localOfflineOnly)) {
             render(combined);
           } else {
             const container = document.getElementById('mission-list-container');
@@ -30864,7 +30970,7 @@ async function readOfflineMissionPackage_() {
         }).catch(function(err) {
           console.warn('Offline mission package unavailable:', err);
           const container = document.getElementById('mission-list-container');
-          if (cachedMissions.length) render(cachedMissions);
+          if (cachedMissions.length || getOutboxItems().some(item => item.method === 'localOfflineFlight' && item.localOfflineOnly)) render(cachedMissions);
           else {
             container.textContent = 'Offline and no cached mission list available.';
             updateOfflineCacheStatus();

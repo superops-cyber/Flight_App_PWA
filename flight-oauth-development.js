@@ -23,11 +23,14 @@
       : 'Backend: not connected';
     window.__PWA_FLIGHT_SYNC_READ_READY__ = Boolean(value.readiness);
     const wasReady = window.__PWA_FLIGHT_SYNC_READY__;
+    const wasCompletedCapable = window.__PWA_COMPLETED_FLIGHT_CAPABILITY__ === 1;
+    window.__PWA_COMPLETED_FLIGHT_CAPABILITY__ = value.readiness?.capabilities?.completedOfflineFlight || 0;
     window.__PWA_FLIGHT_SYNC_READY__ = Boolean(value.authenticated && value.readiness?.writesEnabled);
     recheck.disabled = !value.authenticated || !navigator.onLine;
     window.dispatchEvent(new Event('pwa-flight-sync-state'));
     if (value.readiness) window.dispatchEvent(new Event('pwa-flight-sync-read-ready'));
-    if (!wasReady && window.__PWA_FLIGHT_SYNC_READY__) window.dispatchEvent(new Event('pwa-flight-sync-ready'));
+    if ((!wasReady || (!wasCompletedCapable && window.__PWA_COMPLETED_FLIGHT_CAPABILITY__ === 1)) &&
+        window.__PWA_FLIGHT_SYNC_READY__) window.dispatchEvent(new Event('pwa-flight-sync-ready'));
   }
   function loadGoogle() {
     if (window.google?.accounts?.oauth2) return Promise.resolve();
@@ -62,6 +65,7 @@
   };
   window.__PWA_PROBE_BACKEND__ = () => transport?.checkReady().catch(failure => { status.textContent = failure.message; });
   window.__PWA_OAUTH_ACTOR_KEY__ = () => transport?.getReadiness()?.actorKey || '';
+  window.__PWA_COMPLETED_FLIGHT_CAPABLE__ = () => transport?.getReadiness()?.capabilities?.completedOfflineFlight === 1;
   window.addEventListener('offline', () => {
     if (transport) transport.disconnect();
     else onState({ message: 'Offline. Flight drafts and pending changes remain local.' });
