@@ -33956,13 +33956,15 @@ async function readOfflineMissionPackage_() {
   }
 
   function _waterRwyPairFromIdent_(ident) {
-    const a = String(ident || '').trim().toUpperCase().replace(/^RWY\s*/i, '').replace(/[^0-9]/g, '');
-    if (!a) return '';
-    const main = String(parseInt(a, 10) || '').padStart(2, '0');
-    if (!main || main === '00') return '';
-    const b = _waterRwyReciprocal_(main);
-    if (!b) return '';
-    return [main, b].sort(function(x, y) { return x.localeCompare(y); }).join('/');
+    const parts = String(ident || '').trim().toUpperCase().replace(/^RWY\s*/i, '').split('/');
+    if (!parts.length) return '';
+    const directions = parts.map(function(part) {
+      const match = part.trim().match(/^(\d{1,2})([LCR]?)$/);
+      if (!match || Number(match[1]) < 1 || Number(match[1]) > 36) return '';
+      return String(Number(match[1])).padStart(2, '0') + match[2];
+    });
+    if (directions.some(function(direction) { return !direction; })) return '';
+    return Array.from(new Set(directions)).join('/');
   }
 
   function _waterRwyDirectionOptionsFromPair_(pair) {
