@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.3 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.4 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -4534,7 +4534,10 @@ function wbBuildOfflinePayload_(flightId) {
       return station && num(station.ARM) ? Number(station.ARM) : null;
     };
     const front = arm(['PILOT', 'FRONT', 'FWD'], ['COPILOT', 'CO-PILOT', 'RIGHT_FRONT']);
-    const copilotArm = arm(['COPILOT', 'CO-PILOT', 'RIGHT_FRONT']);
+    const copilotKeywords = ['COPILOT', 'CO-PILOT', 'RIGHT_FRONT'];
+    const hasCopilotStation = Array.isArray(stations) && stations.some(row =>
+      copilotKeywords.some(word => String(row.STATION_NAME || '').toUpperCase().includes(word)));
+    const copilotArm = hasCopilotStation ? arm(copilotKeywords) : front;
     const middle = arm(['MID', 'MIDDLE', 'ROW2', 'PASS']);
     const rear = arm(['AFT', 'REAR', 'ROW3']);
     const fuel = arm(['FUEL', 'TANK']);
@@ -29218,8 +29221,8 @@ function _rbcHandlePhotoFile(file) {
 
     function buildOfflineFlightIds(dateStr) {
       const compact = String(dateStr || '').replace(/-/g, '').slice(2);
-      const stamp = String(Date.now()).slice(-5);
-      const missionId = `OFL${compact}-${stamp}`;
+      const unique = crypto.randomUUID().replace(/-/g, '');
+      const missionId = `OFL${compact}-${unique}`;
       const flightLegId = `${missionId}-01`;
       return { missionId, flightLegId };
     }

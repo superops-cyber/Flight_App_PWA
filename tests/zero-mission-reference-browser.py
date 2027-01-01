@@ -50,6 +50,14 @@ source += `
     tables.DB_Dispatch.push(row);
   }
   result.testOnlineWB = h.context._initializeWBFromSpreadsheet_(h.ss, 'ADS26-001-01');
+  const copilotIndex = tables.REF_Airframes.findIndex(row => row[0] === 'C172' && row[1] === 'COPILOT');
+  const removedStation = tables.REF_Airframes.splice(copilotIndex, 1)[0];
+  result.testSharedFrontWB = h.context._initializeWBFromSpreadsheet_(h.ss, 'ADS26-001-01');
+  const frontStation = tables.REF_Airframes.find(row => row[0] === 'C172' && row[1] === 'PILOT');
+  frontStation[1] = 'FRONT';
+  result.testNamedFrontWB = h.context._initializeWBFromSpreadsheet_(h.ss, 'ADS26-001-01');
+  frontStation[1] = 'PILOT';
+  tables.REF_Airframes.splice(copilotIndex, 0, removedStation);
   result.testPerformance = h.context.calculatePerformanceRolls({
     aircraftType:'C172',weightKg:1200,runwayLengthM:2000,slopePercent:0,
     elevationFt:100,surface:'Paved',surfaceCondition:'DRY',qnhHpa:1013,
@@ -88,6 +96,12 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
     context.route("https://script.google.com/**", lambda route: route.abort())
     page = context.pages[0]
     page.goto(URL, wait_until="domcontentloaded")
+    assert page.evaluate("""() => {
+      const ids = Array.from({length: 1000}, () => buildOfflineFlightIds('2026-12-30'));
+      return new Set(ids.map(id => id.missionId)).size === ids.length &&
+        ids.every(id => /^OFL261230-[a-f0-9]{32}$/.test(id.missionId) &&
+          id.flightLegId === id.missionId + '-01');
+    }""")
     page.locator("#flight-oauth-authorize").click()
     page.locator("#flight-oauth-authorize").click()
     page.wait_for_function("window.__PWA_FLIGHT_SYNC_READ_READY__ === true")
@@ -214,6 +228,29 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
     assert page.evaluate("window.wbData.fuelArm") == package["testOnlineWB"]["fuelArm"]
     assert page.evaluate("window.wbData.cargoAreas") == package["testOnlineWB"]["cargoAreas"]
     assert page.evaluate("window.wbData.envelopeData") == page.evaluate("wbNormalizeEnvelope_", package["testOnlineWB"]["envelopeData"])
+    shared = page.evaluate("""() => {
+      const rows = _offlinePackageSnapshot.pack.references.airframeStations.C172;
+      const index = rows.findIndex(row => row.STATION_NAME === 'COPILOT');
+      const removed = rows.splice(index, 1)[0];
+      try {
+        const payload = wbBuildOfflinePayload_(window.activeLegFlightId);
+        const front = rows.find(row => row.STATION_NAME === 'PILOT');
+        const pilot = {pilot: payload.seats['Pilot Seat'].arm, copilot: payload.seats['Copilot Seat'].arm};
+        front.STATION_NAME = 'FRONT';
+        const named = wbBuildOfflinePayload_(window.activeLegFlightId);
+        const result = {pilot, named: {pilot: named.seats['Pilot Seat'].arm, copilot: named.seats['Copilot Seat'].arm}};
+        front.ARM = '';
+        result.invalidBlocked = wbBuildOfflinePayload_(window.activeLegFlightId) === null;
+        front.ARM = 42;
+        front.STATION_NAME = 'PILOT';
+        return result;
+      } finally { rows.splice(index, 0, removed); }
+    }""")
+    assert shared["pilot"] == {"pilot": package["testSharedFrontWB"]["seats"]["Pilot Seat"]["arm"],
+                               "copilot": package["testSharedFrontWB"]["seats"]["Copilot Seat"]["arm"]}
+    assert shared["named"] == {"pilot": package["testNamedFrontWB"]["seats"]["Pilot Seat"]["arm"],
+                               "copilot": package["testNamedFrontWB"]["seats"]["Copilot Seat"]["arm"]}
+    assert shared["invalidBlocked"]
     before_wb = page.evaluate("window.calculateWB()")
     page.get_by_label("Move occupant to Pilot Seat").select_option(label="Instructor Three (crew)")
     assert page.evaluate("window.wbData.seats['Pilot Seat'].passenger.name") == "Instructor Three"
