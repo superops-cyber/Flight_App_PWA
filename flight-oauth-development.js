@@ -26,8 +26,11 @@
     const wasCompletedCapable = window.__PWA_COMPLETED_FLIGHT_CAPABILITY__ === 1;
     window.__PWA_COMPLETED_FLIGHT_CAPABILITY__ = value.readiness?.capabilities?.completedOfflineFlight || 0;
     window.__PWA_FLIGHT_SYNC_READY__ = Boolean(value.authenticated && value.readiness?.writesEnabled);
+    window.__PWA_TOOL_SYNC_READY__ = Boolean(value.authenticated && value.readiness?.capabilities?.toolSync === 1 &&
+      value.readiness?.toolSyncWritesEnabled === true);
     recheck.disabled = !value.authenticated || !navigator.onLine;
     window.dispatchEvent(new Event('pwa-flight-sync-state'));
+    if (window.__PWA_TOOL_SYNC_READY__) window.dispatchEvent(new Event('pwa-tool-sync-ready'));
     if (value.readiness) window.dispatchEvent(new Event('pwa-flight-sync-read-ready'));
     if ((!wasReady || (!wasCompletedCapable && window.__PWA_COMPLETED_FLIGHT_CAPABILITY__ === 1)) &&
         window.__PWA_FLIGHT_SYNC_READY__) window.dispatchEvent(new Event('pwa-flight-sync-ready'));

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'flightdeck-shell-v26';
+const CACHE_NAME = 'flightdeck-shell-v27';
 const ASSETS = [
   './index.html',
   './manifest.json',
@@ -6,6 +6,8 @@ const ASSETS = [
   './flight-oauth-transport.js',
   './flight-oauth-development.js',
   './flight-package-storage.js',
+  './tool-coordinates.js',
+  './tool-sync.js',
   './material-icons.css',
   './material-icons.ttf',
   'https://cdnjs.cloudflare.com/ajax/libs/materialize/1.0.0/css/materialize.min.css',

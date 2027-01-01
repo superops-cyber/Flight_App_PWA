@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.6 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.7 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -755,7 +755,7 @@ function flightCrewPOB(mission, leg) {
       </div>
       <div class="action-btn" onclick="tab1GuardedAction_('openWaypointModal')">
         <i class="material-icons">place</i>
-        <span>Add Waypoint</span>
+        <span>Cadastrar waypoint ou pista de água</span>
       </div>
       <div class="action-btn" onclick="tab1GuardedAction_('openRunwaySurveyTool')">
         <i class="material-icons">gps_fixed</i>
@@ -788,6 +788,8 @@ function flightCrewPOB(mission, leg) {
   <script src="./flight-oauth-transport.js"></script>
   <script src="./flight-package-storage.js"></script>
   <script src="./flight-oauth-development.js"></script>
+  <script src="./tool-coordinates.js"></script>
+  <script src="./tool-sync.js"></script>
   <script>
 
     // PWA HTTP bridge. Expose the google.script.run compatibility facade
@@ -25141,28 +25143,26 @@ function _rbcHandlePhotoFile(file) {
 
 <div id="modalWaypoint" class="modal" style="overflow-y:auto !important;">
   <div class="modal-content">
-    <h5 style="color: #0b5394; font-weight: bold;">Add Waypoint</h5>
-    <div id="wp-type-banner" style="margin:0 0 8px 0; padding:6px 10px; border-radius:8px; background:#e3f2fd; color:#0b5394; font-size:0.78rem; font-weight:900;">Type: FIX</div>
-    <p style="margin:0 0 10px 0; font-size: 0.78rem; color:#555;">Accepts decimal <code>-2.1234</code> or <code>-2,1234</code>, DMS <code>S 06 05 22</code>, decimal-minutes <code>S 6 5.383</code>, or <code>06°05'22"S</code></p>
+    <h5 style="color: #0b5394; font-weight: bold;">Cadastrar waypoint ou pista de água</h5>
+    <div id="wp-type-banner" style="margin:0 0 8px 0; padding:6px 10px; border-radius:8px; background:#e3f2fd; color:#0b5394; font-size:0.78rem; font-weight:900;">Tipo: waypoint</div>
+    <p style="margin:0 0 10px 0; font-size: 0.78rem; color:#555;">Informe latitude e longitude juntas: <code>-3.5, -60.25</code> ou <code>3°30'S 60°15'W</code>. Para vírgula decimal, separe por ponto e vírgula.</p>
     <div id="wp-fix-fields" class="row" style="margin-bottom:0;">
-      <div class="input-field col s12"><input id="wp_id" type="text"><label>Waypoint ID</label></div>
-      <div class="input-field col s6"><input id="wp_lat" type="text" inputmode="decimal" placeholder="e.g. S 06 05 22" oninput="_wpUpdatePreview()"><label class="active">Latitude</label></div>
-      <div class="input-field col s6"><input id="wp_lon" type="text" inputmode="decimal" placeholder="e.g. W 060 12 34" oninput="_wpUpdatePreview()"><label class="active">Longitude</label></div>
+      <div class="input-field col s12"><input id="wp_id" type="text"><label>Identificação do waypoint</label><span id="wp-examples"></span></div>
     </div>
     <div id="wp-water-fields" class="row" style="display:none; margin-bottom:0;">
-      <div class="input-field col s6"><input id="wp-water-icao" type="text" placeholder="e.g. SWNK"><label class="active">Airport ICAO</label></div>
-      <div class="input-field col s6"><input id="wp-water-pair" type="text" placeholder="e.g. 01/19"><label class="active">Runway Pair</label></div>
-      <div class="input-field col s6"><input id="wp-water-name" type="text" placeholder="e.g. Araca"><label class="active">Water Name</label></div>
-      <div class="input-field col s6"><input id="wp-water-community" type="text" placeholder="Optional"><label class="active">Community</label></div>
-      <div class="input-field col s6"><input id="wp-water-elev" type="number" inputmode="numeric" min="0" placeholder="e.g. 1200"><label class="active">Elevation (ft)</label></div>
-      <div class="input-field col s6"><input id="wp-water-lat" type="text" inputmode="decimal" placeholder="e.g. S 06 05 22" oninput="_wpUpdatePreview()"><label class="active">Midpoint Latitude</label></div>
-      <div class="input-field col s6"><input id="wp-water-lon" type="text" inputmode="decimal" placeholder="e.g. W 060 12 34" oninput="_wpUpdatePreview()"><label class="active">Midpoint Longitude</label></div>
-      <div class="input-field col s6"><input id="wp-water-length" type="number" inputmode="decimal" min="1" placeholder="Optional"><label class="active">Runway Length (m)</label></div>
-      <div class="input-field col s6"><input id="wp-water-width" type="number" inputmode="decimal" min="1" placeholder="Optional"><label class="active">Runway Width (m)</label></div>
+      <div class="input-field col s6"><input id="wp-water-icao" type="text" placeholder="Opcional"><label class="active">ICAO</label></div>
+      <div class="input-field col s6"><input id="wp-water-pair" type="text" placeholder="09, 27, 18L"><label class="active">Cabeceiras (separadas por vírgula)</label></div>
+      <div class="input-field col s6"><input id="wp-water-name" type="text" placeholder="Nome da comunidade"><label class="active">Nome</label></div>
+      <div class="input-field col s6"><input id="wp-water-community" type="text" placeholder="Opcional"><label class="active">Comunidade</label></div>
+      <div class="input-field col s6"><input id="wp-water-elev" type="number" inputmode="numeric" min="0"><label class="active">Elevação (pés)</label></div>
+      <div class="input-field col s6"><input id="wp-water-length" type="number" inputmode="decimal" min="1" placeholder="Opcional"><label class="active">Comprimento (m)</label></div>
+      <div class="input-field col s6"><input id="wp-water-width" type="number" inputmode="decimal" min="1" placeholder="Opcional"><label class="active">Largura (m)</label></div>
     </div>
+    <div class="input-field"><input id="wp-coordinates" type="text" oninput="_wpUpdatePreview()"><label class="active">Coordenadas (latitude, longitude)</label></div>
     <div id="wp-preview-map" style="height:200px; border-radius:6px; margin-bottom:4px; border:1px solid #d6e7ff; display:none;"></div>
     <div id="wp-preview-coords" style="font-size:0.72rem; font-weight:800; color:#0b5394; text-align:center; padding:2px 0 8px 0; display:none;"></div>
-    <button class="btn blue darken-3 w-100 btn-large" onclick="saveNewWaypoint()">Save Waypoint</button>
+    <p id="tool-sync-status" role="status"></p>
+    <button id="wp-save-button" class="btn blue darken-3 w-100 btn-large" onclick="saveNewWaypoint()">Salvar cadastro</button>
   </div>
 </div>
 
@@ -25340,6 +25340,8 @@ function _rbcHandlePhotoFile(file) {
     let _tab1AircraftCheck = null;
     let __tab1AcceptBusy = false;
     let _offlinePackageSnapshot = null;
+    window.__PWA_TOOL_PACKAGE_ACTOR__ = () => _offlinePackageSnapshot?.state === 'complete'
+      ? String(_offlinePackageSnapshot.pack?.syncActorKey || '') : '';
     let _offlinePackageRead = null;
     let _restoringFlightDraft = false;
     let _recoveredReleaseNeedsReview = '';
@@ -28438,6 +28440,7 @@ function _rbcHandlePhotoFile(file) {
           }
           // Keep local module state in sync with window.appData.
           appData = window.appData;
+          window.restoreToolWaypoints?.();
 
           downloadScheduledMissions_();
         })
@@ -29692,6 +29695,7 @@ function _rbcHandlePhotoFile(file) {
           appData = incoming;
         }
         window.appData = appData;
+        window.restoreToolWaypoints?.();
         M.AutoInit();
         renderMissionList();
         updateOfflineCacheStatus();
@@ -30576,6 +30580,7 @@ async function readOfflineMissionPackage_() {
         if (result.referenceReady || result.state === 'complete') {
           appData = { ...appData, aircraft: structuredClone(result.pack.references.startup.aircraft || []) };
           window.appData = appData;
+          window.restoreToolWaypoints?.();
         }
         if ((result.referenceReady || result.state === 'complete') && !isServerAvailable()) {
           const startup = structuredClone(result.pack.references.startup);
@@ -30594,6 +30599,7 @@ async function readOfflineMissionPackage_() {
           }
           appData = { ...appData, ...startup };
           window.appData = appData;
+          window.restoreToolWaypoints?.();
         }
         updateOfflineFlightButtonState();
         _recomputeOverallReadiness_();
@@ -31470,7 +31476,7 @@ async function readOfflineMissionPackage_() {
       const banner = document.getElementById('wp-type-banner');
       const fixWrap = document.getElementById('wp-fix-fields');
       const waterWrap = document.getElementById('wp-water-fields');
-      if (banner) banner.textContent = 'Type: ' + (next === 'WATER' ? 'WATER RUNWAY' : 'FIX');
+      if (banner) banner.textContent = 'Tipo: ' + (next === 'WATER' ? 'pista de água' : 'waypoint');
       if (fixWrap) fixWrap.style.display = next === 'FIX' ? '' : 'none';
       if (waterWrap) waterWrap.style.display = next === 'WATER' ? '' : 'none';
     }
@@ -31479,18 +31485,27 @@ async function readOfflineMissionPackage_() {
       let useWater = false;
       try {
         if (typeof window.flightAppConfirm === 'function') {
-          useWater = !!(await window.flightAppConfirm('Choose type.\nTap WATER to create a water runway entry in DB_Airports.\nTap FIX to create a waypoint in DB_Waypoints.', {
-            title: 'Waypoint Type',
-            okText: 'WATER',
-            cancelText: 'FIX'
+          useWater = !!(await window.flightAppConfirm('Escolha o tipo de cadastro.', {
+            title: 'Tipo de cadastro',
+            okText: 'PISTA DE ÁGUA',
+            cancelText: 'WAYPOINT'
           }));
         } else {
-          useWater = window.confirm('Waypoint type:\nOK = WATER\nCancel = FIX');
+          useWater = window.confirm('Tipo:\nOK = pista de água\nCancelar = waypoint');
         }
       } catch (e) {
         useWater = false;
       }
       _setWaypointMode_(useWater ? 'WATER' : 'FIX');
+      const examples = document.getElementById('wp-examples');
+      if (examples) {
+        const ids = (appData.waypoints || []).map(w => String(w.wp_id || '').trim()).filter(Boolean).slice(0, 4);
+        examples.textContent = ids.length ? 'Exemplos existentes: ' + ids.join(', ') : 'Nenhum waypoint disponível no pacote.';
+      }
+      const legacy = getOutboxItems().filter(item => ['addWaypointToDatabase', 'addWaterRunwayToDatabase'].includes(item.method));
+      const status = document.getElementById('tool-sync-status');
+      window.showToolSyncStatus();
+      if (status && legacy.length) status.textContent += ' ' + legacy.length + ' cadastro(s) antigos preservados para revisão; não serão enviados automaticamente.';
       const elem = document.getElementById('modalWaypoint');
       const instance = M.Modal.getInstance(elem) || M.Modal.init(elem);
       instance.open();
@@ -31524,11 +31539,10 @@ async function readOfflineMissionPackage_() {
     }
 
     function _wpUpdatePreview() {
-      const mode = String(window._wpMode || 'FIX').toUpperCase();
-      const latInputId = mode === 'WATER' ? 'wp-water-lat' : 'wp_lat';
-      const lonInputId = mode === 'WATER' ? 'wp-water-lon' : 'wp_lon';
-      const lat = _parseCoordinate(((document.getElementById(latInputId) || {}).value) || '');
-      const lon = _parseCoordinate(((document.getElementById(lonInputId) || {}).value) || '');
+      let point;
+      try { point = window.parseToolCoordinates(document.getElementById('wp-coordinates').value); }
+      catch (error) { point = null; }
+      const lat = point ? point.latitude : NaN, lon = point ? point.longitude : NaN;
       const mapDiv = document.getElementById('wp-preview-map');
       const coordsDiv = document.getElementById('wp-preview-coords');
       if (!mapDiv) return;
@@ -31589,96 +31603,56 @@ async function readOfflineMissionPackage_() {
 
     function saveNewWaypoint() {
       const mode = String(window._wpMode || 'FIX').toUpperCase();
-
-      const btn = document.querySelector('#modalWaypoint button');
+      const btn = document.getElementById('wp-save-button');
       if (btn) btn.disabled = true;
-
-      if (mode === 'WATER') {
-        const waterData = {
+      try {
+        const point = window.parseToolCoordinates(document.getElementById('wp-coordinates').value);
+        let method, data;
+        if (mode === 'WATER') {
+          const value = id => String(document.getElementById(id).value || '').trim();
+          const designators = value('wp-water-pair').toUpperCase().split(',').map(part => part.trim());
+          if (!designators.length || designators.some(part => !/^(?:0?[1-9]|[12]\d|3[0-6])[LCR]?$/.test(part))) {
+            throw new Error('Informe cabeceiras válidas de 01 a 36, separadas por vírgula.');
+          }
+          const normalized = designators.map(part => part.replace(/^(\d{1,2})/, digits => digits.padStart(2, '0')));
+          if (new Set(normalized).size !== normalized.length) throw new Error('Há cabeceiras repetidas.');
+          const elevation = value('wp-water-elev');
+          if (!elevation || !Number.isFinite(Number(elevation)) || Number(elevation) < 0) throw new Error('Informe a elevação em pés.');
+          for (const id of ['wp-water-length', 'wp-water-width']) {
+            if (value(id) && (!Number.isFinite(Number(value(id))) || Number(value(id)) <= 0)) throw new Error('Comprimento e largura devem ser positivos.');
+          }
+          data = {
           icao: String((document.getElementById('wp-water-icao') || {}).value || '').trim().toUpperCase(),
-          runwayPair: String((document.getElementById('wp-water-pair') || {}).value || '').trim().toUpperCase(),
+          runwayDesignators: normalized.join(','),
           waterName: String((document.getElementById('wp-water-name') || {}).value || '').trim(),
           communityName: String((document.getElementById('wp-water-community') || {}).value || '').trim(),
-          elevationFt: Number((document.getElementById('wp-water-elev') || {}).value || NaN),
-          midpointLat: _parseCoordinate(((document.getElementById('wp-water-lat') || {}).value || '')),
-          midpointLon: _parseCoordinate(((document.getElementById('wp-water-lon') || {}).value || '')),
-          runwayLengthM: Number((document.getElementById('wp-water-length') || {}).value || NaN),
-          runwayWidthM: Number((document.getElementById('wp-water-width') || {}).value || NaN)
-        };
-
-        if (!waterData.icao) { M.toast({ html: 'ICAO is required' }); if (btn) btn.disabled = false; return; }
-        if (!/^\d{2}\/\d{2}$/.test(waterData.runwayPair)) { M.toast({ html: 'Runway pair must be like 01/19' }); if (btn) btn.disabled = false; return; }
-        if (!waterData.waterName) { M.toast({ html: 'Water name is required' }); if (btn) btn.disabled = false; return; }
-        if (!isFinite(waterData.elevationFt)) { M.toast({ html: 'Elevation (ft) is required' }); if (btn) btn.disabled = false; return; }
-        if (isNaN(waterData.midpointLat) || waterData.midpointLat < -90 || waterData.midpointLat > 90) { M.toast({ html: 'Midpoint latitude invalid' }); if (btn) btn.disabled = false; return; }
-        if (isNaN(waterData.midpointLon) || waterData.midpointLon < -180 || waterData.midpointLon > 180) { M.toast({ html: 'Midpoint longitude invalid' }); if (btn) btn.disabled = false; return; }
-
-        const onWaterDone = function() {
-          M.toast({ html: 'Water runway saved: ' + waterData.icao + ' ' + waterData.runwayPair, classes: 'green' });
-          const modal = M.Modal.getInstance(document.getElementById('modalWaypoint'));
-          if (modal) modal.close();
-          ['wp-water-icao','wp-water-pair','wp-water-name','wp-water-community','wp-water-elev','wp-water-lat','wp-water-lon','wp-water-length','wp-water-width'].forEach(function(id){
-            const el = document.getElementById(id); if (el) el.value = '';
-          });
-          if (btn) btn.disabled = false;
-          switchTab(1);
-        };
-
-        window.runOrQueueServerAction({
-          method: 'addWaterRunwayToDatabase',
-          args: [waterData],
-          label: 'Water runway save'
-        }, {
-          onSuccess: function(res) {
-            if (res && res.success) onWaterDone();
-            else { M.toast({ html: 'Error: ' + ((res && res.error) || 'Failed to save water runway'), classes: 'red' }); if (btn) btn.disabled = false; }
-          },
-          onQueued: onWaterDone,
-          onFailure: function(err) {
-            M.toast({ html: 'Error: ' + (err && err.message ? err.message : String(err || 'unknown')), classes: 'red' });
-            if (btn) btn.disabled = false;
+          elevationFt: Number(elevation), midpointLat: point.latitude, midpointLon: point.longitude,
+          runwayLengthM: value('wp-water-length') ? Number(value('wp-water-length')) : null,
+          runwayWidthM: value('wp-water-width') ? Number(value('wp-water-width')) : null
+          };
+          if (!data.waterName) throw new Error('Informe o nome da comunidade ou da pista de água.');
+          method = 'addWaterRunwayToDatabase';
+        } else {
+          data = { wp_id: String(document.getElementById('wp_id').value || '').trim().toUpperCase(),
+            latitude: point.latitude, longitude: point.longitude, type: 'FIX' };
+          if (!data.wp_id) throw new Error('Informe a identificação do waypoint.');
+          if ((appData.waypoints || []).some(w => String(w.wp_id || '').trim().toUpperCase() === data.wp_id)) {
+            throw new Error('Este waypoint já existe.');
           }
-        });
-        return;
-      }
-
-      const data = {
-        wp_id: String((document.getElementById('wp_id') || {}).value || '').trim().toUpperCase(),
-        latitude: _parseCoordinate(((document.getElementById('wp_lat') || {}).value || '')),
-        longitude: _parseCoordinate(((document.getElementById('wp_lon') || {}).value || '')),
-        type: 'FIX'
-      };
-
-      if (!data.wp_id) { M.toast({ html: 'Waypoint ID is required' }); if (btn) btn.disabled = false; return; }
-      if (isNaN(data.latitude) || data.latitude < -90 || data.latitude > 90) { M.toast({ html: 'Latitude: unrecognized format or out of range (±90)' }); if (btn) btn.disabled = false; return; }
-      if (isNaN(data.longitude) || data.longitude < -180 || data.longitude > 180) { M.toast({ html: 'Longitude: unrecognized format or out of range (±180)' }); if (btn) btn.disabled = false; return; }
-
-      const onWaypointDone = function() {
-        M.toast({ html: 'Waypoint saved: ' + data.wp_id, classes: 'green' });
-        if (!appData.waypoints) appData.waypoints = [];
-        appData.waypoints.push({ wp_id: data.wp_id, lat: Number(data.latitude), lon: Number(data.longitude), type: data.type });
-        try {
-          const cached = cacheGet(OFFLINE_CACHE_KEYS.DROPDOWN_DATA);
-          if (cached) { cached.waypoints = appData.waypoints; cacheSet(OFFLINE_CACHE_KEYS.DROPDOWN_DATA, cached); }
-        } catch (e) {}
+          method = 'addWaypointToDatabase';
+        }
+        window.enqueueToolAction(method, data);
+        M.toast({ html: 'Cadastro salvo neste dispositivo; aguardando sincronização.', classes: 'orange' });
         const modal = M.Modal.getInstance(document.getElementById('modalWaypoint'));
         if (modal) modal.close();
-        ['wp_id','wp_lat','wp_lon'].forEach(function(id){ const el = document.getElementById(id); if (el) el.value = ''; });
-        if (btn) btn.disabled = false;
-        switchTab(1);
-      };
-
-      window.runOrQueueServerAction({ method: 'addWaypointToDatabase', args: [data], label: 'Waypoint save' }, {
-        onSuccess: function(res) {
-          if (res && res.success) onWaypointDone();
-          else { M.toast({ html: 'Error saving waypoint' }); if (btn) btn.disabled = false; }
-        },
-        onQueued: onWaypointDone,
-        onFailure: function(err) {
-          M.toast({ html: 'Error: ' + (err && err.message ? err.message : String(err || 'unknown')), classes: 'red' });
-          if (btn) btn.disabled = false;
-        }
-      });
+        ['wp_id', 'wp-coordinates', 'wp-water-icao', 'wp-water-pair', 'wp-water-name',
+          'wp-water-community', 'wp-water-elev', 'wp-water-length', 'wp-water-width'].forEach(id => {
+          document.getElementById(id).value = '';
+        });
+      } catch (error) {
+        console.warn('Cadastro não salvo:', error);
+        M.toast({ html: 'Cadastro não salvo: ' + error.message, classes: 'red' });
+      } finally { if (btn) btn.disabled = false; }
     }
 
     function saveNewPax() {

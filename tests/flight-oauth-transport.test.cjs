@@ -120,6 +120,24 @@ test('completed flight writes require the advertised backend capability', async 
   assert.equal(JSON.parse(f.requests.at(-1).options.body).parameters[0], 'submitCompletedOfflineFlight');
 });
 
+test('tool synchronization has an independent capability and write switch', async () => {
+  const f = fixture();
+  f.respond({ status: 200, payload: { done: true, response: {
+    result: { authenticated: true, protocol: 1, actorKey: 'actor-fixture', writesEnabled: false,
+      capabilities: { toolSync: 1 }, toolSyncWritesEnabled: true }
+  } } });
+  f.grant(); await flush();
+  f.respond({ status: 200, payload: { done: true, response: { result: { status: 'persisted' } } } });
+  assert.equal((await f.transport.call('applyToolSyncOperation', [{}])).status, 'persisted');
+  await assert.rejects(f.transport.call('applyFlightSyncOperation', [{}]), error => error.kind === 'writes-disabled');
+  f.respond({ status: 200, payload: { done: true, response: {
+    result: { authenticated: true, protocol: 1, actorKey: 'actor-fixture', writesEnabled: true,
+      capabilities: { toolSync: 1 }, toolSyncWritesEnabled: false }
+  } } });
+  await f.transport.checkReady();
+  await assert.rejects(f.transport.call('applyToolSyncOperation', [{}]), error => error.kind === 'tools-disabled');
+});
+
 test('a rejected leg request does not disconnect unrelated authenticated requests', async () => {
   const f = fixture();
   f.respond({ status: 200, payload: { done: true, response: {

@@ -29,7 +29,7 @@
       }
     }
     async function call(action, args) {
-      const methods = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'applyFlightSyncOperation', 'createOfflineFlight', 'submitCompletedOfflineFlight', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification'];
+      const methods = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'applyFlightSyncOperation', 'createOfflineFlight', 'submitCompletedOfflineFlight', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification', 'applyToolSyncOperation', 'reconcileToolSyncOperation'];
       if (!methods.includes(action) || !Array.isArray(args)) throw error('Unsupported synchronization request.', 'request');
       if (['applyFlightSyncOperation', 'createOfflineFlight', 'submitCompletedOfflineFlight', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification'].includes(action) &&
           (!config.allowReplay || !readiness?.writesEnabled)) {
@@ -37,6 +37,10 @@
       }
       if (action === 'submitCompletedOfflineFlight' && readiness?.capabilities?.completedOfflineFlight !== 1) {
         throw error('Backend does not support completed Offline Flight submission. The flight remains on this device.', 'unsupported-capability');
+      }
+      if (['applyToolSyncOperation', 'reconcileToolSyncOperation'].includes(action) &&
+          (readiness?.capabilities?.toolSync !== 1 || (action === 'applyToolSyncOperation' && readiness?.toolSyncWritesEnabled !== true))) {
+        throw error('Sincronização de ferramentas indisponível; os cadastros permanecem neste dispositivo.', 'tools-disabled');
       }
       usable();
       const attempt = generation;
