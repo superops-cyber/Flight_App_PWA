@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.7 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.01.1 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -790,6 +790,7 @@ function flightCrewPOB(mission, leg) {
   <script src="./flight-oauth-development.js"></script>
   <script src="./tool-coordinates.js"></script>
   <script src="./tool-sync.js"></script>
+  <script src="./offline-manuals.js"></script>
   <script>
 
     // PWA HTTP bridge. Expose the google.script.run compatibility facade
@@ -28401,13 +28402,6 @@ function _rbcHandlePhotoFile(file) {
             syncEnvelopeCacheForAircraftRegs_(_knownAircraftRegsForEnvelopeSync_().concat(_knownAircraftRegsFromMissions_(list)), { forceRefresh: true });
             // Refresh the mission list UI immediately so newly added flights appear without a hard refresh.
             if (typeof renderMissionList === 'function') renderMissionList();
-            // Cache all aircraft docs for all tails — works offline, survives last-minute aircraft switch
-            google.script.run
-              .withSuccessHandler(function(docsResult) {
-                if (docsResult && docsResult.success) cacheSet(OFFLINE_CACHE_KEYS.AIRCRAFT_DOCS, docsResult);
-              })
-              .withFailureHandler(function() { /* silent — docs cache best-effort */ })
-              .getAircraftDocsForTools('');
             finalizeDownloadSuccess_();
           })
           .withFailureHandler(function(err) {
@@ -33089,35 +33083,7 @@ async function readOfflineMissionPackage_() {
   }
 
   function openAircraftDocsModal() {
-    const overlay = document.getElementById('modal-acft-docs');
-    if (!overlay) return;
-
-    overlay.style.display = 'flex';
-    document.body.style.overflow = 'hidden';
-
-    // Resolve active mission's aircraft tail (may be empty if no mission selected)
-    const missions = cacheGet(OFFLINE_CACHE_KEYS.SCHEDULED_MISSIONS) || [];
-    const mission = missions.find(function(m) { return String(m && m.id || '') === String(activeMission || ''); });
-    const activeTail = String((mission && mission.acft) || '').trim().toUpperCase();
-
-    const cached = cacheGet(OFFLINE_CACHE_KEYS.AIRCRAFT_DOCS);
-    _renderAircraftDocsModal_(cached, activeTail);
-
-    // Background refresh when online — re-render silently when done
-    if (window.google && google.script && google.script.run) {
-      google.script.run
-        .withSuccessHandler(function(result) {
-          if (result && result.success) {
-            cacheSet(OFFLINE_CACHE_KEYS.AIRCRAFT_DOCS, result);
-            // Only re-render if modal is still open
-            if (document.getElementById('modal-acft-docs').style.display !== 'none') {
-              _renderAircraftDocsModal_(result, activeTail);
-            }
-          }
-        })
-        .withFailureHandler(function() { /* silent — already showing cached */ })
-        .getAircraftDocsForTools('');
-    }
+    window.offlineManuals.open();
   }
 
   function _renderAircraftDocsModal_(result, activeTail) {
@@ -33262,53 +33228,16 @@ async function readOfflineMissionPackage_() {
     return String(s || '').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
   }
 
-  const INCLINOMETER_HTML_CACHE_KEY = 'mba_cache_inclinometer_standalone_v1';
-
-  function rwyUpdateInclinometerCacheIndicator_() {
+  async function rwyUpdateInclinometerCacheIndicator_() {
     var el = document.getElementById('incl-cache-status');
     if (!el) return;
-    var ready = !!rwyGetCachedStandaloneHtml_();
+    var ready = false;
+    try { ready = !!(await caches.match(new URL('./inclinometer_hud_standalone.html', location.href).href)); }
+    catch (error) { console.warn('Inclinometer cache check failed:', error); }
     el.textContent = ready
       ? 'Inclinometer offline cache: READY'
-      : 'Inclinometer offline cache: NOT READY (open once online)';
+      : 'Inclinometer offline cache: not yet installed';
     el.style.color = ready ? '#2e7d32' : '#ef6c00';
-  }
-
-  function rwyGetCachedStandaloneHtml_() {
-    try {
-      const raw = localStorage.getItem(INCLINOMETER_HTML_CACHE_KEY);
-      if (!raw) return '';
-      const parsed = JSON.parse(raw);
-      const html = parsed && typeof parsed.html === 'string' ? parsed.html : '';
-      return html && html.trim() ? html : '';
-    } catch (e) {
-      return '';
-    }
-  }
-
-  function rwySetCachedStandaloneHtml_(html) {
-    try {
-      const text = String(html || '');
-      if (!text.trim()) return;
-      localStorage.setItem(INCLINOMETER_HTML_CACHE_KEY, JSON.stringify({
-        savedAt: Date.now(),
-        html: text
-      }));
-      rwyUpdateInclinometerCacheIndicator_();
-    } catch (e) {}
-  }
-
-  function rwyLoadStandaloneHtmlIntoPopup_(popup, html, targetInputId, saveLabel) {
-    popup.document.open();
-    popup.document.write(String(html || ''));
-    popup.document.close();
-    try {
-      popup._incTargetInputId = String(targetInputId || 'angleInput');
-      popup._incSaveLabel = String(saveLabel || 'Save angle');
-      popup._incReturnUrl = String(window.location.href || WEB_APP_URL || '');
-      popup._incStorageKey = 'missionBriefing.inclinometerResult';
-    } catch(e2) {}
-    try { popup.focus(); } catch (e) {}
   }
 
   window.setInclinometerValue = function(value, targetInputId) {
@@ -33357,68 +33286,22 @@ async function readOfflineMissionPackage_() {
   });
   document.addEventListener('DOMContentLoaded', rwyUpdateInclinometerCacheIndicator_);
   window.addEventListener('online', rwyUpdateInclinometerCacheIndicator_);
+  if ('serviceWorker' in navigator) navigator.serviceWorker.ready.then(rwyUpdateInclinometerCacheIndicator_);
 
   function rwyInclinometerOpenStandaloneTab_(targetInputId, saveLabel) {
     rwyConsumeStandaloneInclinometerResult_();
+    const url = new URL('./inclinometer_hud_standalone.html', window.location.href);
+    url.searchParams.set('targetInputId', String(targetInputId || 'angleInput'));
+    url.searchParams.set('saveLabel', String(saveLabel || 'Save angle'));
+    if (targetInputId === 'rwysurvey-slope-popup-pct') url.searchParams.set('unit', 'percent');
+    url.searchParams.set('returnUrl', window.location.href);
     let popup = null;
-    try {
-      popup = window.open('', '_blank');
-    } catch (e) {
-      popup = null;
-    }
-
+    try { popup = window.open(url.href, '_blank'); }
+    catch (error) { console.warn('Inclinometer popup failed:', error); }
     if (!popup) {
       if (window.M) M.toast({ html: 'Popup bloqueado. Permita popups para abrir modo câmera.', classes: 'orange' });
       return false;
     }
-
-    try {
-      popup.document.open();
-      popup.document.write('<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Loading...</title></head><body style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;padding:16px;background:#0b1118;color:#d9e6ef;">Abrindo inclinômetro...</body></html>');
-      popup.document.close();
-    } catch (e) {}
-
-    const cachedHtml = rwyGetCachedStandaloneHtml_();
-
-    if (!google || !google.script || !google.script.run) {
-      if (cachedHtml) {
-        try {
-          rwyLoadStandaloneHtmlIntoPopup_(popup, cachedHtml, targetInputId, saveLabel);
-          if (window.M) M.toast({ html: 'Modo offline: inclinômetro carregado do cache.', classes: 'blue darken-2' });
-          return true;
-        } catch (e) {
-          try { popup.close(); } catch (e2) {}
-          if (window.M) M.toast({ html: 'Falha ao abrir inclinômetro offline.', classes: 'orange' });
-          return false;
-        }
-      }
-      try { popup.close(); } catch (e) {}
-      if (window.M) M.toast({ html: 'Inclinômetro offline indisponível. Abra uma vez online para salvar cache.', classes: 'orange' });
-      return false;
-    }
-
-    google.script.run
-      .withSuccessHandler(function(html) {
-        try {
-          rwySetCachedStandaloneHtml_(html);
-          rwyLoadStandaloneHtmlIntoPopup_(popup, html, targetInputId, saveLabel);
-        } catch (e) {
-          if (window.M) M.toast({ html: 'Falha ao carregar HTML standalone no popup.', classes: 'orange' });
-        }
-      })
-      .withFailureHandler(function(err) {
-        if (cachedHtml) {
-          try {
-            rwyLoadStandaloneHtmlIntoPopup_(popup, cachedHtml, targetInputId, saveLabel);
-            if (window.M) M.toast({ html: 'Backend offline. Inclinômetro aberto do cache.', classes: 'blue darken-2' });
-            return;
-          } catch (e2) {}
-        }
-        try { popup.close(); } catch (e) {}
-        if (window.M) M.toast({ html: 'Falha no backend ao abrir standalone: ' + (err && err.message ? err.message : 'erro'), classes: 'orange' });
-      })
-      .getInclinometerStandaloneHtml();
-
     return true;
   }
 

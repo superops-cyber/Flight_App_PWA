@@ -1,4 +1,4 @@
-const CACHE_NAME = 'flightdeck-shell-v27';
+const CACHE_NAME = 'flightdeck-shell-v28';
 const ASSETS = [
   './index.html',
   './manifest.json',
@@ -8,6 +8,8 @@ const ASSETS = [
   './flight-package-storage.js',
   './tool-coordinates.js',
   './tool-sync.js',
+  './offline-manuals.js',
+  './inclinometer_hud_standalone.html',
   './material-icons.css',
   './material-icons.ttf',
   'https://cdnjs.cloudflare.com/ajax/libs/materialize/1.0.0/css/materialize.min.css',
@@ -43,6 +45,11 @@ self.addEventListener('fetch', (e) => {
   const shellUrl = new URL('./index.html', self.registration.scope);
   const url = new URL(e.request.url);
   const scope = new URL(self.registration.scope);
+  const inclinometerUrl = new URL('./inclinometer_hud_standalone.html', scope);
+  if (url.origin === inclinometerUrl.origin && url.pathname === inclinometerUrl.pathname) {
+    e.respondWith(caches.open(CACHE_NAME).then(async cache => (await cache.match(inclinometerUrl.href)) || fetch(e.request)));
+    return;
+  }
   const shellNavigation = e.request.mode === 'navigate' && url.origin === scope.origin &&
     (url.pathname === scope.pathname || url.pathname === shellUrl.pathname);
   if (shellNavigation) {

@@ -68,6 +68,10 @@
   };
   window.__PWA_PROBE_BACKEND__ = () => transport?.checkReady().catch(failure => { status.textContent = failure.message; });
   window.__PWA_OAUTH_ACTOR_KEY__ = () => transport?.getReadiness()?.actorKey || '';
+  window.__PWA_MANUAL_DOWNLOAD__ = (fileId, onMetadata) => {
+    if (!transport) return Promise.reject(new Error('Authorize with Google first.'));
+    return transport.downloadManual(fileId, onMetadata);
+  };
   window.__PWA_COMPLETED_FLIGHT_CAPABLE__ = () => transport?.getReadiness()?.capabilities?.completedOfflineFlight === 1;
   window.addEventListener('offline', () => {
     if (transport) transport.disconnect();

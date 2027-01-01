@@ -138,6 +138,24 @@ test('tool synchronization has an independent capability and write switch', asyn
   await assert.rejects(f.transport.call('applyToolSyncOperation', [{}]), error => error.kind === 'tools-disabled');
 });
 
+test('manual retrieval requires advertised support and is independent of flight writes', async () => {
+  const f = fixture();
+  f.grant(); await flush();
+  await assert.rejects(f.transport.call('getOfflineManualsMetadata', []),
+    error => error.kind === 'unsupported-capability');
+  await assert.rejects(f.transport.downloadManual('fixtureFileId123'),
+    error => error.kind === 'unsupported-capability');
+  assert.equal(f.requests.length, 1);
+  f.respond({ status: 200, payload: { done: true, response: {
+    result: { authenticated: true, protocol: 1, actorKey: 'actor-fixture',
+      writesEnabled: false, capabilities: { offlineManuals: 1 } }
+  } } });
+  await f.transport.checkReady();
+  f.respond({ status: 200, payload: { done: true, response: { result: { success: true, docs: [] } } } });
+  assert.equal((await f.transport.call('getOfflineManualsMetadata', [])).success, true);
+  assert.equal(f.requests.at(-1).options.headers.Authorization, 'Bearer test-token');
+});
+
 test('a rejected leg request does not disconnect unrelated authenticated requests', async () => {
   const f = fixture();
   f.respond({ status: 200, payload: { done: true, response: {
