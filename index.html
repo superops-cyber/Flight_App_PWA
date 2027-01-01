@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.2 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2026.12.31.3 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -4498,7 +4498,7 @@ function wbBuildOfflinePayload_(flightId) {
     if (member.provisional) member.plannedWeight = wbResolvePilotWeight_(member.name).weight;
   });
   const aircraftObj = wbFindAircraft_(aircraftReg) || {};
-  const wbTemplate = (function() {
+  let wbTemplate = (function() {
     const target = String(aircraftReg || '').trim().toUpperCase();
     if (!target) return null;
     try {
@@ -4519,7 +4519,71 @@ function wbBuildOfflinePayload_(flightId) {
     return null;
   })();
 
-  if (!wbTemplate && _offlinePackageSnapshot?.referenceReady && !_packageLegData_(flightId)) {
+  const isLocalReferenceFlight = /^OFL\d+-/i.test(String(mission.id || '')) && _offlinePackageSnapshot?.referenceReady;
+  if (isLocalReferenceFlight) {
+    const refs = _offlinePackageSnapshot.pack.references;
+    const reg = _offfltNormalizeReg_(aircraftReg);
+    const record = refs.aircraftRecords?.[reg];
+    const type = String(record?.AIRCRAFT_TYPE || '').trim().toUpperCase();
+    const stations = refs.airframeStations?.[type];
+    const num = value => value !== null && value !== undefined && String(value).trim() !== '' && Number.isFinite(Number(value));
+    const arm = (words, excluded = []) => {
+      const station = Array.isArray(stations) && stations.find(row =>
+        words.some(word => String(row.STATION_NAME || '').toUpperCase().includes(word)) &&
+        !excluded.some(word => String(row.STATION_NAME || '').toUpperCase().includes(word)));
+      return station && num(station.ARM) ? Number(station.ARM) : null;
+    };
+    const front = arm(['PILOT', 'FRONT', 'FWD'], ['COPILOT', 'CO-PILOT', 'RIGHT_FRONT']);
+    const copilotArm = arm(['COPILOT', 'CO-PILOT', 'RIGHT_FRONT']);
+    const middle = arm(['MID', 'MIDDLE', 'ROW2', 'PASS']);
+    const rear = arm(['AFT', 'REAR', 'ROW3']);
+    const fuel = arm(['FUEL', 'TANK']);
+    const cargoStation = arm(['CARGO', 'BAG', 'FREIGHT']);
+    const cargo = Array.isArray(stations) ? stations.filter(row =>
+      /CARGO|POD/.test(String(row.STATION_NAME || '').toUpperCase())) : [];
+    const fuelBurnValue = num(record?.FUEL_BURN_PER_HOUR) ? Number(record.FUEL_BURN_PER_HOUR)
+      : num(record?.BURN_LPH) ? Number(record.BURN_LPH) : null;
+    if (!record || !type || !num(record.EMPTY_WEIGHT) || Number(record.EMPTY_WEIGHT) <= 0 ||
+        !num(record.EMPTY_ARM) || !num(record.MTOW) || Number(record.MTOW) <= 0 ||
+        fuelBurnValue === null || fuelBurnValue <= 0 ||
+        !['PILOT_SEAT_KGS', 'MID_SEAT_KGS', 'AFT_SEAT_KGS'].every(key => num(record[key]) && Number(record[key]) >= 0) ||
+        [front, copilotArm, middle, rear, fuel, cargoStation].some(value => value === null) ||
+        !cargo.length || cargo.some(row => !num(row.ARM) || !num(row.MAX_WEIGHT_LBS) || Number(row.MAX_WEIGHT_LBS) < 0) ||
+        crew.members.some(member => member.provisional || !(member.plannedWeight > 0))) {
+      console.error('W&B aircraft or crew references are incomplete for', aircraftReg);
+      return null;
+    }
+    const limit = keys => {
+      const key = keys.find(name => num(record[name]) && Number(record[name]) > 0);
+      return key ? Number(record[key]) : 0;
+    };
+    const seatRows = [
+      ['pilot', 'Pilot Seat', front, 'PILOT_SEAT_KGS', true],
+      ['copilot', 'Copilot Seat', copilotArm, 'PILOT_SEAT_KGS', false],
+      ['lh-mid', 'LH Mid Seat', middle, 'MID_SEAT_KGS', false],
+      ['rh-mid', 'RH Mid Seat', middle, 'MID_SEAT_KGS', false],
+      ['lh-aft', 'LH Aft Seat', rear, 'AFT_SEAT_KGS', false],
+      ['rh-aft', 'RH Aft Seat', rear, 'AFT_SEAT_KGS', false]
+    ];
+    wbTemplate = {
+      airframeData: { Empty_Weight: Number(record.EMPTY_WEIGHT), Empty_Arm: Number(record.EMPTY_ARM),
+        MTOW: Number(record.MTOW), Fuel_Burn_Per_Hour: fuelBurnValue,
+        MTOW_LAND: limit(['MTOW_LAND', 'MAX_TAKEOFF_WEIGHT_LAND', 'TAKEOFF_WEIGHT_LAND']),
+        MTOW_WATER: limit(['MTOW_WATER', 'MAX_TAKEOFF_WEIGHT_WATER', 'TAKEOFF_WEIGHT_WATER']),
+        MLW_LAND: limit(['MLW_LAND', 'MAX_LANDING_WEIGHT_LAND', 'LANDING_WEIGHT_LAND']),
+        MLW_WATER: limit(['MLW_WATER', 'MAX_LANDING_WEIGHT_WATER', 'LANDING_WEIGHT_WATER']) },
+      fuelArm: fuel,
+      cargoArm: cargoStation,
+      seats: Object.fromEntries(seatRows.map(([seatId, label, seatArm, key, locked]) =>
+        [label, { seatId, arm: seatArm, weight: Number(record[key]), locked }])),
+      cargoAreas: cargo.map(row => {
+        const name = String(row.STATION_NAME).trim();
+        const maxWeightLbs = num(row.MAX_WEIGHT_LBS) ? Number(row.MAX_WEIGHT_LBS) : 0;
+        return { id: name.replace(/\s+/g, '_').toLowerCase(), name, arm: Number(row.ARM),
+          maxWeightLbs, maxWeightKg: maxWeightLbs > 0 ? maxWeightLbs / 2.20462 : 0 };
+      }).sort((a, b) => a.arm - b.arm)
+    };
+  } else if (!wbTemplate && _offlinePackageSnapshot?.referenceReady && !_packageLegData_(flightId)) {
     return null;
   }
 
@@ -4531,11 +4595,13 @@ function wbBuildOfflinePayload_(flightId) {
   const fuelArm = wbNum_(wbTemplate && wbTemplate.fuelArm, emptyArm);
   const midArm = pilotArm + 28;
   const aftArm = midArm + 22;
-  const cargoArm = aftArm + 16;
+  const cargoArm = isLocalReferenceFlight ? wbTemplate.cargoArm : aftArm + 16;
 
   const seatDefs = (function() {
     if (wbTemplate && wbTemplate.seats && typeof wbTemplate.seats === 'object') {
-      const knownOrder = ['pilot', 'copilot', 'rh-mid', 'lh-mid', 'rh-aft', 'lh-aft'];
+      const knownOrder = isLocalReferenceFlight
+        ? ['pilot', 'copilot', 'lh-mid', 'rh-mid', 'lh-aft', 'rh-aft']
+        : ['pilot', 'copilot', 'rh-mid', 'lh-mid', 'rh-aft', 'lh-aft'];
       const defs = Object.keys(wbTemplate.seats).map(function(seatName) {
         const seat = wbTemplate.seats[seatName] || {};
         const key = String(seat.seatId || seatName || '').trim();
@@ -4654,7 +4720,7 @@ function wbBuildOfflinePayload_(flightId) {
       occupiedWeight: occupiedWeight,
       isOccupied: isOccupied,
       enabled: status === 'installed',
-      locked: idx < crewOccupants.length
+      locked: isLocalReferenceFlight ? def.locked : idx < crewOccupants.length
     };
 
     seats[def.label] = {
@@ -4665,7 +4731,7 @@ function wbBuildOfflinePayload_(flightId) {
       enabled: status === 'installed',
       passenger: passenger,
       occupiedWeight: occupiedWeight,
-      locked: idx < crewOccupants.length
+      locked: isLocalReferenceFlight ? def.locked : idx < crewOccupants.length
     };
   });
 
@@ -4764,7 +4830,10 @@ function wbBuildOfflinePayload_(flightId) {
     type: 'fuel'
   });
 
-  const envelopeData = wbFindCachedEnvelopeForAircraft_(aircraftReg);
+  const envelopeData = isLocalReferenceFlight
+    ? wbNormalizeEnvelope_(_offlinePackageSnapshot.pack.references.envelopes?.[
+        String(_offlinePackageSnapshot.pack.references.aircraftRecords?.[_offfltNormalizeReg_(aircraftReg)]?.AIRCRAFT_TYPE || '').trim().toUpperCase()])
+    : wbFindCachedEnvelopeForAircraft_(aircraftReg);
   if (envelopeData.length < 3) return null;
 
   return {
@@ -4779,6 +4848,7 @@ function wbBuildOfflinePayload_(flightId) {
     time: String(leg.time || mission.time || ''),
     route: `${String(leg.from || '').trim().toUpperCase()} -> ${String(leg.to || '').trim().toUpperCase()}`,
     airframeData: {
+      ...(isLocalReferenceFlight ? wbTemplate.airframeData : {}),
       Empty_Weight: emptyWeight,
       Empty_Arm: emptyArm,
       MTOW: mtow,
@@ -7056,6 +7126,32 @@ window.setupWB = async function(flightId) {
   try {
     const cachedPayload = readCachedWBPayload_(flightId);
     const offlinePayload = wbBuildOfflinePayload_(flightId);
+    const localReferenceFlight = /^OFL\d+-/i.test(String(flightId || '')) &&
+      !_offlinePackageSnapshot?.pack?.dispatchMissionIds?.includes(_missionIdFromLegId_(flightId));
+    if (localReferenceFlight) {
+      const signature = payload => JSON.stringify({
+        aircraft: payload.aircraft,
+        airframeData: payload.airframeData,
+        fuelArm: payload.fuelArm,
+        envelopeData: payload.envelopeData,
+        seats: Object.fromEntries(Object.entries(payload.seats || {}).map(([name, seat]) =>
+          [name, { arm: seat.arm, weight: seat.weight }])),
+        cargoAreas: payload.cargoAreas
+      });
+      if (!_offlinePackageSnapshot?.referenceReady || !offlinePayload ||
+          (cachedPayload && signature(cachedPayload) !== signature(offlinePayload))) {
+        window.wbData = null;
+        const message = 'The current aircraft W&B references are missing, invalid, or differ from the saved flight. Review the aircraft configuration before proceeding.';
+        console.error(message, flightId);
+        if (typeof window.flightAppAlert === 'function') window.flightAppAlert(message, { title: 'Weight & Balance' });
+        else if (window.M) M.toast({ html: message, classes: 'red' });
+        return;
+      }
+      const payload = cachedPayload || offlinePayload;
+      if (!cachedPayload) cacheWBPayload_(flightId, payload);
+      applyWBPayload_(payload);
+      return;
+    }
 
     if (!isServerAvailable() || !window.google || !google.script || !google.script.run) {
       if (cachedPayload && wbFindCachedEnvelopeForAircraft_(cachedPayload.aircraft).length >= 3) {
@@ -7156,7 +7252,7 @@ window.onBriefingFuelUpdated_ = function(flightId, fuelLiters) {
 };
 
 window.tab3ValidateBeforeProceed = function() {
-  if (!wbCrewWeightsValid_()) {
+  if (!window.wbData || !wbCrewWeightsValid_()) {
     if (window.M) M.toast({ html: 'Enter and verify actual body weights for all assigned crew.', classes: 'orange' });
     return false;
   }
@@ -8222,7 +8318,11 @@ window.tab3ClearForNextLeg = function() {
   function buildLocalPerformanceSetup_(icao) {
     const airportCode = String(icao || '').trim().toUpperCase();
     const aircraftTypeKey = _perfAircraftTypeMatchKey_(window.performanceTab4 && window.performanceTab4.aircraftType || '');
-    const airports = (window.appData && Array.isArray(window.appData.airports)) ? window.appData.airports : [];
+    const localReferenceFlight = /^OFL\d+-/i.test(String(window.performanceTab4?.flightId || ''));
+    const packageAirports = localReferenceFlight && _offlinePackageSnapshot?.referenceReady
+      ? _offlinePackageSnapshot.pack.references.startup.airports : null;
+    const airports = Array.isArray(packageAirports) ? packageAirports
+      : (window.appData && Array.isArray(window.appData.airports)) ? window.appData.airports : [];
     const runwayRows = airports.filter(function(r) {
       return String(r && r.icao || '').trim().toUpperCase() === airportCode;
     });
@@ -8234,7 +8334,7 @@ window.tab3ClearForNextLeg = function() {
       const headingDeg = headingFromField > 0 ? headingFromField : _perfHeadingFromIdent_(ident);
       const lengthM = _perfToMeters_(r.runwayLength);
       const widthM = _perfToMeters_(r.runwayWidth);
-      const slope = _perfCalcNum(r.runwaySlopePercent, 0);
+      let slope = _perfCalcNum(r.runwaySlopePercent, 0);
       let slopeProfile = _perfParseJsonSafe_(r.runwaySlopeProfile, []);
       if (!Array.isArray(slopeProfile) || !slopeProfile.length) {
         slopeProfile = [{ distance: Math.max(lengthM, 1), slope: slope }];
@@ -8257,7 +8357,26 @@ window.tab3ClearForNextLeg = function() {
         ? verifiedOp.obstacleAngles50m
         : (Array.isArray(knownObj.obstacleAngles50m) ? knownObj.obstacleAngles50m : []);
       const surveySlopeSegments = Array.isArray(verifiedOp.slopeSegments) ? verifiedOp.slopeSegments : [];
-      if ((!Array.isArray(slopeProfile) || !slopeProfile.length) && Array.isArray(knownObj.slopeProfile) && knownObj.slopeProfile.length) {
+      if (localReferenceFlight) {
+        const source = Array.isArray(knownObj.slopeProfile) && knownObj.slopeProfile.length
+          ? knownObj.slopeProfile : _perfParseJsonSafe_(r.runwaySlopeProfile, []);
+        slopeProfile = (Array.isArray(source) ? source : []).map(seg => ({
+          distance: _perfCalcNum(seg?.distance ?? seg?.length ?? seg?.segmentM, 0),
+          slope: _perfCalcNum(seg?.slope ?? seg?.slopePercent ?? seg?.grade, 0)
+        })).filter(seg => seg.distance > 0 && Number.isFinite(seg.distance) && Number.isFinite(seg.slope));
+        if (slopeProfile.length) {
+          const total = slopeProfile.reduce((sum, seg) => sum + seg.distance, 0);
+          slope = slopeProfile.reduce((sum, seg) => sum + seg.distance * seg.slope, 0) / total;
+        } else {
+          slopeProfile = [{ distance: Math.max(drawLengthM, 0), slope }];
+        }
+        if (surveySlopeSegments.length) {
+          const total = surveySlopeSegments.reduce((sum, seg) => sum + Math.max(Number(seg?.distance || seg?.distanceM || 0), 0), 0);
+          if (total) slope = surveySlopeSegments.reduce((sum, seg) =>
+            sum + Math.max(Number(seg?.distanceM || seg?.distance || 0), 0) *
+              (Number(seg?.slope || seg?.slopePercent || 0) || 0), 0) / total;
+        }
+      } else if ((!Array.isArray(slopeProfile) || !slopeProfile.length) && Array.isArray(knownObj.slopeProfile) && knownObj.slopeProfile.length) {
         slopeProfile = knownObj.slopeProfile;
       }
 
@@ -8267,7 +8386,10 @@ window.tab3ClearForNextLeg = function() {
         headingDeg: headingDeg,
         length: drawLengthM,
         width: drawWidthM,
-        cutdownAreaM: _perfCalcNum(verifiedOp.cutdownAreaM, _perfCalcNum(knownObj.cutdownAreaM, _perfCalcNum(knownObj.clearway, 0))),
+        cutdownAreaM: _perfCalcNum(verifiedOp.cutdownAreaM, _perfCalcNum(
+          localReferenceFlight && knownObj.briefingCard?.cutdownAreaM > 0 ? knownObj.briefingCard.cutdownAreaM
+            : localReferenceFlight && knownObj.briefingCard?.clearway > 0 ? knownObj.briefingCard.clearway : knownObj.cutdownAreaM,
+          _perfCalcNum(knownObj.clearway, 0))),
         internalUpdatedAt: String((knownObj.currentSurveyVersion && knownObj.currentSurveyVersion.publishedAt) || (knownObj.verifiedSurvey && knownObj.verifiedSurvey.capturedAt) || knownObj.updatedAt || '').trim(),
         slope: slope,
         elevation: _perfCalcNum(r.elevationFt, 0),
@@ -8294,34 +8416,51 @@ window.tab3ClearForNextLeg = function() {
       return String(a.rwyIdent || '').localeCompare(String(b.rwyIdent || ''));
     });
 
-    const fallbackRef = readGlobalPerformanceReference_() || { baseRows: [], perfRows: [] };
-    const activeRef = window.performanceTab4.calcReference || fallbackRef;
+    const reference = localReferenceFlight && _offlinePackageSnapshot?.referenceReady
+      ? _offlinePackageSnapshot.pack.references.performanceReferences?.global : null;
+    if (localReferenceFlight && (!reference || !runways.every(runway =>
+        runway.rwyIdent && runway.rwyIdent !== 'RWY' && runway.length > 0 && runway.surface))) return null;
+    const fallbackRef = reference || readGlobalPerformanceReference_() || { baseRows: [], perfRows: [] };
+    const activeRef = localReferenceFlight ? fallbackRef : (window.performanceTab4.calcReference || fallbackRef);
     const perfRows = (Array.isArray(activeRef && activeRef.perfRows) ? activeRef.perfRows : []).filter(function(row) {
       if (!aircraftTypeKey) return true;
       return _perfAircraftTypeMatchKey_(_perfCalcValue(row, ['AIRCRAFT_TYPE', 'TYPE_FOR_PERFORMANCE'], '')) === aircraftTypeKey;
     });
+    if (localReferenceFlight && (!aircraftTypeKey || !perfRows.length)) return null;
     const flapSourceRows = perfRows.length ? perfRows : (Array.isArray(activeRef && activeRef.perfRows) ? activeRef.perfRows : []);
     const flapSet = {};
     flapSourceRows.forEach(function(row) {
-      const flapVal = _perfCalcNum(_perfCalcValue(row, ['FLAP_SETTING'], NaN), NaN);
+      const flapVal = localReferenceFlight
+        ? parseFloat(_perfCalcValue(row, ['FLAP_SETTING'], ''))
+        : _perfCalcNum(_perfCalcValue(row, ['FLAP_SETTING'], NaN), NaN);
       if (!isNaN(flapVal)) flapSet[flapVal] = true;
     });
     const derivedFlaps = Object.keys(flapSet)
       .map(function(v) { return Number(v); })
       .filter(function(v) { return !isNaN(v); })
       .sort(function(a, b) { return a - b; });
+    if (localReferenceFlight && !derivedFlaps.length) return null;
     const fallbackFlaps = [10, 20, 25];
     const flapOptions = derivedFlaps.length ? derivedFlaps : fallbackFlaps;
+    const humidityOptions = localReferenceFlight
+      ? [...new Set(activeRef.perfRows.map(row => parseFloat(row.HUMIDITY)).filter(Number.isFinite))].sort((a, b) => a - b)
+      : [60, 90];
+    const surfaceOptions = localReferenceFlight
+      ? [...new Set(activeRef.perfRows.map(row => String(row.SURFACE || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b))
+      : (window.performanceTab4.manualSurfaceOptions || []).slice();
+    const pavedSurface = surfaceOptions.find(surface => /^(ASPHALT|PAVED)$/i.test(surface));
 
     return {
       runways: runways,
       flapOptions: flapOptions,
-      humidityOptions: [60, 90],
-      surfaceOptions: (window.performanceTab4.manualSurfaceOptions || []).slice(),
+      humidityOptions: humidityOptions,
+      surfaceOptions: surfaceOptions,
       surfaceTranslator: {
-        'ASFALTO': 'Asphalt',
-        'ASPHALTO': 'Asphalt',
-        'CONCRETO': 'Asphalt',
+        'ASFALTO': pavedSurface || (localReferenceFlight ? 'Paved' : 'Asphalt'),
+        'ASPHALTO': pavedSurface || (localReferenceFlight ? 'Paved' : 'Asphalt'),
+        'CONCRETO': pavedSurface || (localReferenceFlight ? 'Paved' : 'Asphalt'),
+        'ASFALTO CONCRETO': pavedSurface || 'Paved',
+        'CIMENTO': pavedSurface || 'Paved',
         'GRAMA': 'Grass to 6"',
         'GRAMA CURTA': 'Short Grass',
         'GRAMA LONGA': 'Long Grass',
@@ -9132,6 +9271,22 @@ window.tab3ClearForNextLeg = function() {
     }
     const cachedSetup = readCachedPerformanceSetup_(window.performanceTab4.fromIcao || '', window.performanceTab4.aircraftType || '');
     const localSetup = buildLocalPerformanceSetup_(window.performanceTab4.fromIcao || '');
+    const localReferenceFlight = /^OFL\d+-/i.test(String(window.performanceTab4.flightId || ''));
+    window.performanceTab4.localReferenceInvalid = localReferenceFlight && !localSetup;
+    if (localReferenceFlight) {
+      if (localSetup) {
+        applyPerformanceSetupData_(localSetup);
+      } else {
+        window.performanceTab4.runways = [];
+        window.performanceTab4.calcReference = { baseRows: [], perfRows: [] };
+        const runwaySel = document.getElementById('perf-runway');
+        if (runwaySel) runwaySel.innerHTML = '<option value="">No verified runway data</option>';
+        const message = 'Cached runway or aircraft performance references are missing or invalid.';
+        console.error(message, window.performanceTab4.flightId);
+        _perfShowSurfaceError_(message);
+      }
+      return;
+    }
 
     if (!window.google || !google.script || !google.script.run) {
       if (cachedSetup) {
@@ -9987,6 +10142,10 @@ window.tab3ClearForNextLeg = function() {
   };
 
   window.calculatePerformanceTab4 = function(silentMode, opts) {
+    if (window.performanceTab4.localReferenceInvalid) {
+      _perfShowSurfaceError_('Cached runway or aircraft performance references are missing or invalid.');
+      return;
+    }
     opts = opts || {};
     const idx = Number(document.getElementById('perf-runway')?.value || 0);
     const runway = (window.performanceTab4.runways || [])[idx] || null;
@@ -27801,7 +27960,6 @@ function _rbcHandlePhotoFile(file) {
         preservedOperationalRecords: [], retainedMissions: [], restoredMissions: [],
         clearedSelections: [], unreadableQueue: false };
       const plan = { summary, changes: [], recoveries: [], deleteRecoveries: [] };
-      if (!pack.missions.length) return { ...result, refreshPlan: plan };
       const state = {};
       for (const key of Object.keys(localStorage)) state[key] = localStorage.getItem(key);
       const desired = { ...state };
@@ -27854,8 +28012,10 @@ function _rbcHandlePhotoFile(file) {
       catch (error) { throw new Error('Active flight recovery is unreadable: ' + error.message); }
       if (saved?.missionId) known.add(saved.missionId);
       for (const id of known) {
+        if (!wasScheduled(id, previous)) continue;
         const entry = previous?.missions?.find(e => e.summary?.id === id);
         const operations = items.filter(item => itemMission(item) === id);
+        if (operations.some(item => item.actorKey && item.actorKey !== previous?.syncActorKey)) continue;
         const identity = entry ? creation(entry) : String(operations[0]?.missionCreationId || '');
         if (samePilot(previous) && wasScheduled(id, previous) && canUse(id, identity)) continue; // sourceRevision is deliberately irrelevant
         const localState = Object.fromEntries(Object.entries(state).filter(([key]) =>
@@ -29083,6 +29243,7 @@ function _rbcHandlePhotoFile(file) {
 
       const missionDetails = {
         id: missionId,
+        offlineLocalDraft: true,
         date: payload.date,
         acft: payload.acft,
         pilot: payload.pilot,
@@ -29348,7 +29509,12 @@ function _rbcHandlePhotoFile(file) {
       const applyDataAndStart = function(data, fromCache, options) {
         const incoming = (data && typeof data === 'object') ? data : {};
         const opts = (options && typeof options === 'object') ? options : {};
-        if (opts.merge && appData && typeof appData === 'object') {
+        if (fromCache && !isServerAvailable() && _offlinePackageSnapshot?.referenceReady) {
+          const startup = _offlinePackageSnapshot.pack.references.startup;
+          appData = Object.assign({}, incoming, appData, startup, {
+            aircraft: Array.isArray(appData.aircraft) ? appData.aircraft : startup.aircraft
+          });
+        } else if (opts.merge && appData && typeof appData === 'object') {
           appData = Object.assign({}, appData, incoming);
         } else {
           appData = incoming;
@@ -30774,7 +30940,10 @@ async function readOfflineMissionPackage_() {
             acft = findAircraft(cached.aircraft);
           }
           const packageAircraft = !acft;
-          check.packageBacked = !!pack || packageAircraft || (!isServerAvailable() && !!_packageMissionEntry_(missionId));
+          const dispatchIds = _offlinePackageSnapshot?.pack?.dispatchMissionIds;
+          const localDraft = /^OFL\d+-/i.test(missionId) && mission.offlineLocalDraft === true &&
+            Array.isArray(dispatchIds) && !dispatchIds.includes(missionId);
+          check.packageBacked = !localDraft && (!!pack || packageAircraft || (!isServerAvailable() && !!_packageMissionEntry_(missionId)));
           if (packageAircraft) {
             pack = pack || await readVerifiedOfflineMissionPackage_();
             if (!isCurrent()) return;

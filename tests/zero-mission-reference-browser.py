@@ -18,14 +18,43 @@ let source = fs.readFileSync(file, 'utf8');
 source = source.slice(0, source.indexOf("test('Execution API"));
 source += `
   const tables = fixture(0), headers = tables.DB_Pilots[0];
+  tables.REF_Airframes.push(['C172', 'COPILOT', 43, 300], ['C206', 'COPILOT', 43, 300]);
+  for (const row of tables.REF_Airframes.slice(1)) {
+    const arms = {PILOT:42, COPILOT:43, MID:85, AFT:110, CARGO:120, FUEL:55};
+    row[2] = arms[row[1]];
+  }
+  tables.DB_Airports[0].push('KNOWN_FEATURES', 'SLOPE_PROFILE');
+  tables.DB_Airports.slice(1).forEach(row => row.push(JSON.stringify({
+    slopeProfile:[{distance:100,slope:1},{distance:200,slope:4}],
+    verifiedOperational:{lengthM:1800,widthM:25,surface:'Paved',
+      slopeSegments:[{distanceM:200,slopePercent:2},{distanceM:100,slopePercent:5}]},
+    briefingCard:{cutdownAreaM:20}
+  }), ''));
+  headers.push('PERSON_TYPE');
+  tables.DB_Pilots[1].push('STAFF');
   const student = {NAME:'Student Two',EMAIL:'student@example.org',STAFF_ID:'P2',
-    ACTIVE:'Y',PRIMARY_ROLE:'STUDENT',WEIGHT_KGS:65,MEDICAL_EXPIRY:'2027-01-01'};
+    ACTIVE:'Y',PRIMARY_ROLE:'STUDENT',PERSON_TYPE:'STUDENT',WEIGHT_KGS:65,MEDICAL_EXPIRY:'2027-01-01'};
   const instructor = {NAME:'Instructor Three',EMAIL:'instructor@example.org',STAFF_ID:'P3',
-    ACTIVE:'Y',PRIMARY_ROLE:'PILOT',WEIGHT_KGS:75,MEDICAL_EXPIRY:'2027-01-01'};
+    ACTIVE:'Y',PRIMARY_ROLE:'PILOT',PERSON_TYPE:'STAFF',WEIGHT_KGS:75,MEDICAL_EXPIRY:'2027-01-01'};
   tables.DB_Pilots.push(headers.map(header => student[header] ?? ''));
   tables.DB_Pilots.push(headers.map(header => instructor[header] ?? ''));
-  const result = harness(tables).export(7);
+  const h = harness(tables);
+  const result = h.export(7);
   result.syncActorKey = 'fixture-actor';
+  result.testOnlineSetup = h.context._getPerformanceSetupFromSpreadsheet_(h.ss, 'SBGR', 'C172');
+  const rows = fixture(1).DB_Dispatch.slice(1);
+  for (const row of rows) {
+    row[tables.DB_Dispatch[0].indexOf('PILOT')] = 'Instructor Three';
+    row[tables.DB_Dispatch[0].indexOf('COPILOT')] = 'Student Two';
+    row[tables.DB_Dispatch[0].indexOf('RAW_DATA')] = JSON.stringify({pax:[]});
+    tables.DB_Dispatch.push(row);
+  }
+  result.testOnlineWB = h.context._initializeWBFromSpreadsheet_(h.ss, 'ADS26-001-01');
+  result.testPerformance = h.context.calculatePerformanceRolls({
+    aircraftType:'C172',weightKg:1200,runwayLengthM:2000,slopePercent:0,
+    elevationFt:100,surface:'Paved',surfaceCondition:'DRY',qnhHpa:1013,
+    tempC:25,humidityPct:50,windSpeedKts:0,runwayHeadingDeg:90,flapSetting:0
+  });
   return result;
 `;
 const result = new Function('__dirname', 'require', source)(path.dirname(file), require);
@@ -140,13 +169,191 @@ with tempfile.TemporaryDirectory(prefix="flightapp-zero-missions-") as profile, 
     assert page.locator("#offflt_pilot option[value='Instructor Three']").count() == 1
     assert page.locator("#offflt_copilot option[value='Student Two']").count() == 1
     assert page.evaluate("_offfltHasRealEnvelope('PT-ONE')")
-    assert page.evaluate("""() => {
-      window.currentBriefingMission = {
-        id: 'LOCAL-001', acft: 'PT-ONE', pilot: 'Test Pilot',
-        legs: [{flightLegId: 'LOCAL-001-01', pax: []}]
-      };
-      return wbBuildOfflinePayload_('LOCAL-001-01') === null;
+    page.locator("#offflt_date").fill("2026-12-31")
+    page.locator("#offflt_acft").select_option("PT-ONE")
+    page.locator("#offflt_pilot").select_option("Instructor Three")
+    page.locator("#offflt_copilot").select_option("Student Two")
+    page.locator("#offflt_from").fill("SBGR")
+    page.locator("#offflt_to").fill("SBRJ")
+    for ack in ["license", "duty", "auth"]:
+        page.locator("label:has(#offflt_ack_" + ack + ") span").click()
+    page.locator("#btn-offflt-save").click()
+    page.wait_for_function("document.querySelector('[id^=\"row-OFL\"]') !== null", timeout=10000)
+    row = page.locator("[id^='row-OFL']").first
+    row.click()
+    page.wait_for_function("!document.querySelector('#btnNext').disabled", timeout=10000)
+    page.locator("#btnNext").click()
+    page.locator("#brief_startTach").wait_for()
+    print("PASS: training flight created offline and Tab 2 opened")
+    page.evaluate("""() => {
+      document.querySelectorAll('.brief-tank-input').forEach(el => {
+        el.value = '40'; el.dispatchEvent(new Event('input', {bubbles:true}));
+      });
+      briefSetStartupTank_('LM');
+      const tach = document.querySelector('#brief_startTach');
+      tach.value = '100.5'; tach.dispatchEvent(new Event('input', {bubbles:true}));
+      window.flightAppConfirm = async () => true;
     }""")
+    page.locator("#btnNext").click()
+    page.wait_for_function("currentTab === 3 && window.wbData && window.wbData.flightId", timeout=10000)
+    assert page.evaluate("window.wbData.seats['Pilot Seat'].passenger.name") == "Student Two"
+    assert page.evaluate("window.wbData.seats['Copilot Seat'].passenger.name") == "Instructor Three"
+    assert page.evaluate("window.wbData.seats['Pilot Seat'].arm") == 42
+    assert page.evaluate("window.wbData.seats['Copilot Seat'].arm") == 43
+    for seat in ["Pilot Seat", "Copilot Seat", "LH Mid Seat", "RH Mid Seat", "LH Aft Seat", "RH Aft Seat"]:
+        actual = page.evaluate("name => window.wbData.seats[name]", seat)
+        expected = package["testOnlineWB"]["seats"][seat]
+        assert actual["arm"] == expected["arm"] and actual["weight"] == expected["weight"]
+        if expected["passenger"]:
+            assert actual["passenger"]["name"] == expected["passenger"]["name"]
+            assert actual["passenger"]["weight"] == expected["passenger"]["weight"]
+    for field in ["Empty_Weight", "Empty_Arm", "MTOW", "Fuel_Burn_Per_Hour"]:
+        actual = page.evaluate("field => window.wbData.airframeData[field]", field)
+        expected = package["testOnlineWB"]["airframeData"][field]
+        assert actual == expected, (field, actual, expected)
+    assert page.evaluate("window.wbData.fuelArm") == package["testOnlineWB"]["fuelArm"]
+    assert page.evaluate("window.wbData.cargoAreas") == package["testOnlineWB"]["cargoAreas"]
+    assert page.evaluate("window.wbData.envelopeData") == page.evaluate("wbNormalizeEnvelope_", package["testOnlineWB"]["envelopeData"])
+    before_wb = page.evaluate("window.calculateWB()")
+    page.get_by_label("Move occupant to Pilot Seat").select_option(label="Instructor Three (crew)")
+    assert page.evaluate("window.wbData.seats['Pilot Seat'].passenger.name") == "Instructor Three"
+    assert page.evaluate("window.wbData.seats['Copilot Seat'].passenger.name") == "Student Two"
+    after_wb = page.evaluate("window.calculateWB()")
+    assert after_wb["totalWeight"] == before_wb["totalWeight"]
+    assert after_wb["cg"] != before_wb["cg"]
+    page.locator("#wb-manifest-rows .manifest-row").filter(has_text="LH Mid Seat").get_by_role("button", name="BASE").click()
+    page.get_by_label("Move occupant to LH Mid Seat").select_option(label="Student Two (crew)")
+    assert page.evaluate("window.wbData.seats['LH Mid Seat'].passenger.name") == "Student Two"
+    assert page.evaluate("window.wbData.seats['Copilot Seat'].passenger") is None
+    print("PASS: cached references initialize training W&B")
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_function("window.wbData && window.wbData.flightId && currentTab === 3", timeout=10000)
+    assert page.evaluate("window.wbData.seats['Pilot Seat'].passenger.name") == "Instructor Three"
+    assert page.evaluate("window.wbData.seats['LH Mid Seat'].passenger.name") == "Student Two"
+    for seat in ["Pilot Seat", "LH Mid Seat"]:
+        page.locator("[id='verify-btn-" + seat + "']").click()
+    assert page.evaluate("wbCrewWeightsValid_()")
+    page.locator("#btnNext").click()
+    page.wait_for_function("currentTab === 4 && window.performanceTab4 && window.performanceTab4.calcReference", timeout=10000)
+    assert page.evaluate("window.performanceTab4.calcReference.baseRows.length") > 0
+    local_runway = page.evaluate("buildLocalPerformanceSetup_('SBGR').runways[0]")
+    online_runway = package["testOnlineSetup"]["runways"][0]
+    for field in ["length", "width", "surface", "slope", "slopeProfile", "cutdownAreaM"]:
+        assert local_runway[field] == online_runway[field], (field, local_runway[field], online_runway[field])
+    page.locator("#perf-runway").select_option(index=1)
+    page.locator("#perf-flaps").select_option(index=1)
+    page.locator("#perf-surface-condition").select_option("DRY")
+    page.locator("#perf-humidity-low").click()
+    page.locator("#perf-calm-wind-btn").click()
+    page.evaluate("""() => {
+      for (const [id, value] of [['perf-qnh', '1013'], ['perf-temp', '25']]) {
+        const field = document.getElementById(id);
+        field.value = value;
+        field.dispatchEvent(new Event('input', {bubbles:true}));
+        field.dispatchEvent(new Event('change', {bubbles:true}));
+      }
+    }""")
+    page.wait_for_function("getComputedStyle(document.getElementById('perf-results')).display !== 'none'", timeout=10000)
+    assert page.locator("#perf-to-roll").inner_text() != "0 m"
+    result = page.evaluate("""() => calculatePerformanceLocally_({
+      aircraftType:'C172',weightKg:1200,runwayLengthM:2000,slopePercent:0,
+      elevationFt:100,surface:'Paved',surfaceCondition:'DRY',qnhHpa:1013,
+      tempC:25,humidityPct:50,windSpeedKts:0,runwayHeadingDeg:90,flapSetting:0
+    }, window.performanceTab4.calcReference)""")
+    assert {key: result[key] for key in package["testPerformance"]} == package["testPerformance"]
+    print("PASS: seating survives refresh and performance references initialize")
+    context.close()
+    context = pw.chromium.launch_persistent_context(profile, channel="msedge", headless=True, offline=True)
+    page = context.pages[0]
+    page.goto(URL, wait_until="domcontentloaded")
+    page.wait_for_function("currentTab === 4 && window.performanceTab4 && window.performanceTab4.calcReference", timeout=10000)
+    page.locator("#step3").click()
+    page.wait_for_function("currentTab === 3 && window.wbData && window.wbData.flightId", timeout=10000)
+    assert page.evaluate("window.wbData.seats['Pilot Seat'].passenger.name") == "Instructor Three"
+    assert page.evaluate("window.wbData.seats['LH Mid Seat'].passenger.name") == "Student Two"
+    print("PASS: training flight, crew seating and performance survive offline restart")
+    page.locator("#step1").click()
+    page.locator("#btn-offline-flight").click()
+    page.locator("#offflt_date").fill("2026-12-30")
+    page.locator("#offflt_acft").select_option("PT-TWO")
+    page.locator("#offflt_pilot").select_option("Test Pilot")
+    page.locator("#offflt_from").fill("SBGR")
+    page.locator("#offflt_to").fill("SBRJ")
+    for ack in ["license", "duty", "auth"]:
+        page.locator("label:has(#offflt_ack_" + ack + ") span").click()
+    page.locator("#btn-offflt-save").click()
+    page.wait_for_function("document.querySelectorAll('[id^=\"row-OFL\"]').length === 2", timeout=10000)
+    page.locator("[id^='row-OFL']").first.click()
+    page.wait_for_function("!document.querySelector('#btnNext').disabled", timeout=10000)
+    page.locator("#btnNext").click()
+    page.locator("#brief_startTach").wait_for()
+    page.evaluate("""() => {
+      document.querySelectorAll('.brief-tank-input').forEach(el => {
+        el.value = '40'; el.dispatchEvent(new Event('input', {bubbles:true}));
+      });
+      briefSetStartupTank_('LM');
+      const tach = document.querySelector('#brief_startTach');
+      tach.value = '100.5'; tach.dispatchEvent(new Event('input', {bubbles:true}));
+      window.flightAppConfirm = async () => true;
+    }""")
+    page.locator("#btnNext").click()
+    page.wait_for_function("currentTab === 3 && window.wbData && window.wbData.aircraft === 'PT-TWO'", timeout=10000)
+    assert page.evaluate("window.wbData.seats['Pilot Seat'].passenger.name") == "Test Pilot"
+    assert page.evaluate("window.wbData.seats['Copilot Seat'].passenger") is None
+    assert page.evaluate("""() => {
+      const refs = _offlinePackageSnapshot.pack.references;
+      const row = refs.aircraftRecords['PT-TWO'];
+      const prior = row.EMPTY_WEIGHT;
+      row.EMPTY_WEIGHT = '';
+      try { return wbBuildOfflinePayload_(window.activeLegFlightId) === null; }
+      finally { row.EMPTY_WEIGHT = prior; }
+    }""")
+    assert page.evaluate("""() => {
+      const rows = _offlinePackageSnapshot.pack.references.airframeStations.C206;
+      const seat = rows.find(row => row.STATION_NAME === 'COPILOT');
+      const prior = seat.ARM;
+      seat.ARM = '';
+      try { return wbBuildOfflinePayload_(window.activeLegFlightId) === null; }
+      finally { seat.ARM = prior; }
+    }""")
+    assert page.evaluate("""async () => {
+      const row = _offlinePackageSnapshot.pack.references.aircraftRecords['PT-TWO'];
+      const prior = row.EMPTY_WEIGHT;
+      const originalAlert = window.flightAppAlert;
+      let shown = false;
+      window.flightAppAlert = () => { shown = true; };
+      row.EMPTY_WEIGHT = '';
+      try {
+        await window.setupWB(window.activeLegFlightId);
+        const blocked = shown && window.wbData === null && !window.tab3ValidateBeforeProceed();
+        row.EMPTY_WEIGHT = prior;
+        await window.setupWB(window.activeLegFlightId);
+        return blocked && window.wbData?.aircraft === 'PT-TWO';
+      } finally {
+        row.EMPTY_WEIGHT = prior;
+        window.flightAppAlert = originalAlert;
+      }
+    }""")
+    page.locator("[id='verify-btn-Pilot Seat']").click()
+    page.locator("#btnNext").click()
+    page.wait_for_function("currentTab === 4 && window.performanceTab4 && window.performanceTab4.aircraftReg === 'PT-TWO'", timeout=10000)
+    assert page.evaluate("window.performanceTab4.calcReference.baseRows.length") > 0
+    assert page.evaluate("""() => {
+      const refs = _offlinePackageSnapshot.pack.references.performanceReferences;
+      const prior = refs.global;
+      refs.global = null;
+      try {
+        window.setupPerformanceTab({...window.performanceTab4});
+        window.calculatePerformanceTab4(false);
+        return window.performanceTab4.localReferenceInvalid &&
+          window.performanceTab4.runways.length === 0 &&
+          getComputedStyle(document.getElementById('perf-results')).display === 'none';
+      } finally {
+        refs.global = prior;
+        window.setupPerformanceTab({...window.performanceTab4});
+      }
+    }""")
+    print("PASS: solo offline flight reaches performance without a scheduled mission")
     context.close()
 
 print("PASS: zero missions, reference dropdowns, refresh and offline browser restart")

@@ -34,6 +34,8 @@ const mission2=mission1.map(row=>renumber(row,'ADS26-002'));
 const setDispatch=rows=>{tables.DB_Dispatch.length=1;rows.forEach(r=>tables.DB_Dispatch.push(r));};
 const exportPack=()=>h.context.pwaOfflineSyncAPI('exportOfflineMissionPackage',[7]);
 const p1=exportPack();                         // ADS26-001 scheduled and downloadable
+setDispatch([]);
+const p0=exportPack();                         // all scheduled missions cancelled
 setDispatch(mission2);
 const p2=exportPack();                         // ADS26-001 cancelled: gone from dispatch entirely
 const farMission1=mission1.map(row=>{const r=row.slice();r[2]='2026-12-25';return r;});
@@ -44,7 +46,7 @@ setDispatch(editedMission1.concat(mission2));
 const p3=exportPack();                         // ADS26-001 ID present again with changed source data
 setDispatch(editedMission1.map(row=>{const r=row.slice();r[9]=JSON.stringify({...JSON.parse(r[9]),missionCreationId:'22222222-2222-4222-8222-222222222222'});return r;}).concat(mission2));
 const p4=exportPack();                         // immediate cancellation + replacement, without an intermediate refresh
-console.log(JSON.stringify({p1,p2,p2b,p3,p4}));
+console.log(JSON.stringify({p0,p1,p2,p2b,p3,p4}));
 """
 packs = json.loads(subprocess.check_output(["node", "-e", script], cwd=backend, text=True, encoding="utf8"))
 incomplete = json.loads(packs["p1"]["json"])
@@ -67,7 +69,7 @@ for entry in legacy["missions"]:
 legacy_json = json.dumps(legacy, separators=(",", ":"), ensure_ascii=False).encode()
 legacy_transfer = {"json": legacy_json.decode(), "bytes": len(legacy_json),
                    "digest": hashlib.sha256(legacy_json).hexdigest(), "actorKey": packs["p1"]["actorKey"]}
-for name in ["p1", "p2", "p2b", "p3", "p4"]:
+for name in ["p0", "p1", "p2", "p2b", "p3", "p4"]:
     pack = json.loads(packs[name]["json"])
     assert pack["completeness"]["ready"], (name, pack["completeness"])
     assert isinstance(pack.get("dispatchMissionIds"), list), name
@@ -388,3 +390,58 @@ with tempfile.TemporaryDirectory(prefix="flightapp-operational-records-") as pro
     context.close()
     print("PASS: independent fuel/training records survive cancellation while preliminary drafts and operations are deleted")
     print("PASS: legacy package data cannot attach to a newly UUID-marked replacement")
+
+with tempfile.TemporaryDirectory(prefix="flightapp-prelim-zero-") as profile, sync_playwright() as pw:
+    context, page, state = launch(pw, profile)
+    state["transfer"] = packs["p1"]
+    assert "Package downloaded and saved" in authorize_and_refresh(page)
+    page.evaluate("""() => {
+      const entry = _offlinePackageSnapshot.pack.missions[0];
+      cacheSet(missionCacheKey('ADS26-001'), {...entry.detail,
+        actualFuelLogs:[{flightLegId:'ADS26-001-01',changeQty:20,verified:'YES'}]});
+      localStorage.setItem('mba_lesson_eval_ADS26-001_TEST','{"result":"training-record"}');
+      runOrQueueServerAction({method:'saveMissionToLog',args:[{flightLegId:'ADS26-001-01',startTach:100.5}]});
+      runOrQueueServerAction({method:'saveMissionToLog',args:[{flightLegId:'OFL261231-12345-01',startTach:101}]});
+    }""")
+    state["transfer"] = packs["p0"]
+    status = authorize_and_refresh(page)
+    assert "preliminary flight data deleted" in status, status
+    archived = recoveries(page)
+    assert len(archived) == 1 and archived[0]["independent"] is True
+    assert archived[0]["operationalRecords"]["actualFuelLogs"][0]["changeQty"] == 20
+    assert archived[0]["localState"]["mba_lesson_eval_ADS26-001_TEST"]
+    assert page.evaluate("getOutboxItems().map(item => item.args[0].flightLegId)") == ["OFL261231-12345-01"]
+    context.close()
+    print("PASS: zero missions reconcile preliminary cancellation without deleting unrelated work")
+
+with tempfile.TemporaryDirectory(prefix="flightapp-cancel-zero-") as profile, sync_playwright() as pw:
+    context, page, state = launch(pw, profile)
+    state["transfer"] = packs["p1"]
+    assert "Package downloaded and saved" in authorize_and_refresh(page)
+    page.evaluate("_registerOfflineShell_()")
+    page.wait_for_function("navigator.serviceWorker.controller !== null", timeout=25000)
+    context.set_offline(True)
+    page.reload(wait_until="domcontentloaded")
+    page.locator("#row-ADS26-001").wait_for()
+    activate_leg_offline(page, "100.5")
+    page.evaluate("""() => runOrQueueServerAction({method:'releaseBrakes', label:'Brakes release',
+      args:[{flightLegId:'ADS26-001-01', missionId:'ADS26-001', riskTotal:5}]})""")
+    page.evaluate("switchTab(1)")
+    before = json.loads(page.evaluate(PRELIM_KEYS))
+    context.set_offline(False)
+    state["transfer"] = packs["p0"]
+    status = authorize_and_refresh(page)
+    assert "local flight records were preserved for review: ADS26-001" in status, status
+    archived = recoveries(page)
+    assert len(archived) == 1 and archived[0]["actualFlight"] is True
+    assert len(archived[0]["operations"]) == before["queue"]
+    assert archived[0]["localState"]["mba_cache_mission_ADS26-001"] == before["cache"]
+    context.set_offline(True)
+    context.close()
+    context = pw.chromium.launch_persistent_context(profile, channel="msedge", offline=True)
+    page = context.pages[0]
+    page.goto(url, wait_until="domcontentloaded")
+    page.wait_for_function("_offlinePackageSnapshot && _offlinePackageSnapshot.referenceReady")
+    assert recoveries(page) == archived
+    context.close()
+    print("PASS: cancellation with zero missions preserves actual flight records through offline restart")
