@@ -1,4 +1,4 @@
-const CACHE_NAME = 'flightdeck-shell-v36';
+const CACHE_NAME = 'flightdeck-shell-v37';
 const ASSETS = [
   './index.html',
   './manifest.json',

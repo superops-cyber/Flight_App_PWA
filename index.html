@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.02.3 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.02.4 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -32808,6 +32808,8 @@ async function readOfflineMissionPackage_() {
           <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
             <button class="btn blue-grey darken-2" onclick="waterRwyPickAnglePhoto()">CAPTURE ANGLE PHOTO</button>
             <div id="water-rwy-angle-photo-status" style="font-size:0.76rem; color:#546e7a;">No angle photo selected.</div>
+            <button type="button" id="water-rwy-view-pending-photo" onclick="waterRwyOpenPhoto_(-1)" style="display:none;">View offline</button>
+            <button type="button" id="water-rwy-cancel-photo-intent" onclick="waterRwyCancelPhotoIntent_()" style="display:none;">Cancel interrupted photo</button>
           </div>
 
           <div style="display:grid; grid-template-columns:1fr 1fr auto; gap:8px; align-items:end;">
@@ -34032,6 +34034,7 @@ async function readOfflineMissionPackage_() {
   let waterSurveyDraftOpen = false;
   let waterSurveyDraftListeners = false;
   let waterSurveySubmission = null;
+  let waterSurveyPhotoBusy = 0;
 
   function _waterSurveyDraftActor_() {
     const saved = window.__PWA_TOOL_PACKAGE_ACTOR__?.() || '';
@@ -34133,6 +34136,7 @@ async function readOfflineMissionPackage_() {
       ' (±' + Math.round(Number(midpoint.acc)) + 'm)';
     waterRwySetAnglePhotoStatus_(waterRunwaySurveyState.pendingAnglePhoto
       ? 'Photo: ' + String(waterRunwaySurveyState.pendingAnglePhoto.name || 'saved') : 'No angle photo selected.');
+    waterRwyRenderPendingPhoto_();
     waterRwyRenderLists();
     _waterSurveyDraftStatus_('Saved draft restored. GPS is paused.', false);
   }
@@ -34249,6 +34253,7 @@ async function readOfflineMissionPackage_() {
       else _waterSurveyDraftStatus_('Draft will be saved on this device.', false);
       waterRwyUpdateRegistrationStatus_();
       waterSurveyDraftOpen = true;
+      waterRwyRecoverPhoto_();
       if (!waterSurveyDraftListeners) {
         ['input', 'change', 'click'].forEach(function(type) {
           modal.addEventListener(type, function() { setTimeout(_waterSurveySaveDraft_, 0); });
@@ -34533,6 +34538,18 @@ async function readOfflineMissionPackage_() {
 
   function waterRwyTapMeasureAngle() {
     const st = waterRunwaySurveyState;
+    if (waterSurveyPhotoBusy || st.pendingPhotoIntent) {
+      _waterSurveyDraftStatus_('Wait for the pending photo to be recovered or saved before capturing an angle.', true);
+      return;
+    }
+    if (st.pendingAnglePhoto && st.pendingAnglePhoto.id) {
+      const direction = String((document.getElementById('water-rwy-direction') || {}).value || '').trim().toUpperCase();
+      if (st.pendingAnglePhoto.location !== st.icao || st.pendingAnglePhoto.runwayPair !== st.selectedPair ||
+          st.pendingAnglePhoto.direction !== direction || direction !== st.selectedDirection) {
+        _waterSurveyDraftStatus_('The pending photo belongs to a different runway or direction. Restore its original selection before measuring.', true);
+        return;
+      }
+    }
     if (!st.gps.tracking || !st.gps.current || !st.gps.startFix) {
       if (window.M) M.toast({ html: 'Start measuring first', classes: 'orange' });
       return;
@@ -34552,7 +34569,9 @@ async function readOfflineMissionPackage_() {
       return;
     }
     const note = String((document.getElementById('water-rwy-angle-note') || {}).value || '').trim();
+    const pendingPhoto = st.pendingAnglePhoto;
     st.captures.push({
+      ...(pendingPhoto && pendingPhoto.id ? { measurementId: pendingPhoto.measurementId } : {}),
       distanceM: dist,
       angleDeg: Number(angle.toFixed(1)),
       note: note,
@@ -34562,7 +34581,14 @@ async function readOfflineMissionPackage_() {
       ts: new Date().toISOString()
     });
     st.pendingAnglePhoto = null;
+    if (pendingPhoto && pendingPhoto.id && !_waterSurveySaveDraft_()) {
+      st.captures.pop();
+      st.pendingAnglePhoto = pendingPhoto;
+      _waterSurveyDraftStatus_('Angle not saved; its photo remains pending. Resolve the draft storage error and retry.', true);
+      return;
+    }
     waterRwySetAnglePhotoStatus_('No angle photo selected.');
+    waterRwyRenderPendingPhoto_();
     const angleInput = document.getElementById('water-rwy-angle-input');
     const angleNote = document.getElementById('water-rwy-angle-note');
     if (angleInput) angleInput.value = '';
@@ -34605,7 +34631,8 @@ async function readOfflineMissionPackage_() {
         angleEl.textContent = 'No angles captured.';
       } else {
         angleEl.innerHTML = st.captures.map(function(c, i) {
-          return '<div style="padding:4px 0; border-bottom:1px solid #eceff1;">#' + (i + 1) + ' · ' + c.distanceM + 'm · ' + c.angleDeg + '°' + (c.note ? ' · ' + c.note : '') + '</div>';
+          return '<div style="padding:4px 0; border-bottom:1px solid #eceff1;">#' + (i + 1) + ' · ' + c.distanceM + 'm · ' + c.angleDeg + '°' + (c.note ? ' · ' + c.note : '') +
+            (c.photo && c.photo.id ? ' <button type="button" onclick="waterRwyOpenPhoto_(' + i + ')">View offline</button>' : '') + '</div>';
         }).join('');
       }
     }
@@ -34628,6 +34655,10 @@ async function readOfflineMissionPackage_() {
 
   function waterRwyPickAnglePhoto() {
     const st = waterRunwaySurveyState;
+    if (waterSurveyPhotoBusy || st.pendingAnglePhoto || st.pendingPhotoIntent) {
+      _waterSurveyDraftStatus_('The existing pending photo must be associated before choosing another.', true);
+      return;
+    }
     if (!st.icao) {
       if (window.M) M.toast({ html: 'Set ICAO first', classes: 'orange' });
       return;
@@ -34652,69 +34683,145 @@ async function readOfflineMissionPackage_() {
   async function waterRwyUploadAnglePhoto_(file) {
     const st = waterRunwaySurveyState;
     const icao = String(st.icao || '').trim().toUpperCase();
-    const rwyIdent = String(st.selectedDirection || '').trim().toUpperCase();
-    if (!icao) return;
-    waterRwySetAnglePhotoStatus_('Uploading photo...');
+    const rwyIdent = String((document.getElementById('water-rwy-direction') || {}).value || '').trim().toUpperCase();
+    const pair = String(st.selectedPair || '').trim().toUpperCase();
+    const ts = new Date();
+    if (waterSurveyPhotoBusy || st.pendingAnglePhoto || st.pendingPhotoIntent) {
+      _waterSurveyDraftStatus_('The existing pending photo must be associated before choosing another.', true);
+      return;
+    }
+    waterSurveyPhotoBusy++;
     try {
+      if (!waterSurveyDraftOpen || waterSurveySubmission || !icao || !pair || !rwyIdent ||
+          !_waterRwyDirectionOptionsFromPair_(pair).includes(rwyIdent)) {
+        throw new Error('Open an editable survey and select its runway direction before saving a photo.');
+      }
+      const actor = _waterSurveyDraftActor_();
+      if (actor !== waterSurveyDraftActor) throw new Error('Account changed while this survey was open.');
+      if (!st.surveyDraftId) st.surveyDraftId = 'water_survey_' + crypto.randomUUID();
+      const intent = { id: 'water_photo_' + crypto.randomUUID(), measurementId: 'water_angle_' + crypto.randomUUID(),
+        location: icao, runwayPair: pair, direction: rwyIdent };
+      st.pendingPhotoIntent = intent;
+      if (!_waterSurveySaveDraft_()) {
+        st.pendingPhotoIntent = null;
+        throw new Error('Could not save the photo recovery identity.');
+      }
+      waterRwySetAnglePhotoStatus_('Saving photo locally...');
       const rawDataUrl = await _rwySurveyReadFileAsDataUrl_(file);
       const compressedDataUrl = await _rwySurveyShrinkImageDataUrl_(rawDataUrl);
-      const parts = compressedDataUrl.split(',');
-      if (parts.length < 2) throw new Error('Invalid image data');
-      const header = parts[0] || '';
-      const mimeMatch = header.match(/data:([^;]+);base64/i);
-      const mimeType = (mimeMatch && mimeMatch[1]) ? mimeMatch[1] : 'image/jpeg';
-      const base64Data = parts[1];
-      const ts = new Date();
       const stamp = ts.toISOString().replace(/[.:]/g, '-');
       const fileName = _rwySurveyPhotoSafeName_(icao + '_' + String(rwyIdent || 'WTRWY') + '_ANGLE_' + stamp + '_' + (file.name || 'photo.jpg'));
-
-      window.runOrQueueServerAction({
-        method: 'uploadRunwaySurveyPhoto',
-        args: [{
-          icao: icao,
-          rwyIdent: rwyIdent,
-          fileName: fileName,
-          mimeType: mimeType,
-          base64Data: base64Data,
-          source: 'water_angle',
-          takenAt: ts.toISOString()
-        }],
-        label: 'Water runway angle photo ' + icao + ' ' + rwyIdent
-      }, {
-        onSuccess: function(resp) {
-          st.pendingAnglePhoto = {
-            name: fileName,
-            status: 'uploaded',
-            fileId: resp && resp.fileId ? String(resp.fileId) : '',
-            url: resp && resp.url ? String(resp.url) : '',
-            source: 'water_angle',
-            takenAt: ts.toISOString()
-          };
-          waterRwySetAnglePhotoStatus_('Photo ready: ' + fileName);
-          if (window.M) M.toast({ html: 'Angle photo uploaded', classes: 'green' });
-        },
-        onQueued: function() {
-          st.pendingAnglePhoto = {
-            name: fileName,
-            status: 'queued',
-            fileId: '',
-            url: '',
-            source: 'water_angle',
-            takenAt: ts.toISOString()
-          };
-          waterRwySetAnglePhotoStatus_('Photo queued offline: ' + fileName);
-          if (window.M) M.toast({ html: 'Offline: angle photo queued', classes: 'orange' });
-        },
-        onFailure: function(err) {
-          st.pendingAnglePhoto = null;
-          waterRwySetAnglePhotoStatus_('Photo upload failed');
-          if (window.M) M.toast({ html: 'Angle photo upload failed: ' + (err && err.message ? err.message : String(err)), classes: 'red' });
-        }
-      });
+      if (!waterSurveyDraftOpen || st !== waterRunwaySurveyState || _waterSurveyDraftActor_() !== actor ||
+          localStorage.getItem(_waterSurveyDraftKey_(actor)) !== waterSurveyDraftRaw) throw new Error('Survey changed while processing photo.');
+      const saved = await window.surveyPhotoStorage.save({
+        draftId: st.surveyDraftId, location: icao, direction: rwyIdent, source: 'water_angle', name: fileName,
+        originalName: file.name || 'photo.jpg', capturedAt: ts.toISOString(),
+        originalFileModifiedAt: Number.isFinite(file.lastModified) ? new Date(file.lastModified).toISOString() : '',
+        association: intent
+      }, _rwyDataUrlToFile_(compressedDataUrl, fileName));
+      if (!waterSurveyDraftOpen || st !== waterRunwaySurveyState || _waterSurveyDraftActor_() !== actor ||
+          localStorage.getItem(_waterSurveyDraftKey_(actor)) !== waterSurveyDraftRaw) throw new Error('Survey changed; reopen the original draft to recover the photo.');
+      st.pendingAnglePhoto = waterRwyPhotoRef_(saved);
+      st.pendingPhotoIntent = null;
+      if (!_waterSurveySaveDraft_()) {
+        st.pendingAnglePhoto = null;
+        st.pendingPhotoIntent = intent;
+        throw new Error('Photo stored, but draft reference was not saved; reopen the draft to recover it.');
+      }
+      waterRwySetAnglePhotoStatus_('Photo saved locally: ' + fileName);
+      waterRwyRenderPendingPhoto_();
+      _waterSurveyDraftStatus_('Photo saved locally; photo synchronization is not yet available. Browser storage may be removed under storage pressure.', false);
     } catch (e) {
-      st.pendingAnglePhoto = null;
-      waterRwySetAnglePhotoStatus_('Photo upload failed');
-      if (window.M) M.toast({ html: 'Angle photo error: ' + (e && e.message ? e.message : String(e)), classes: 'red' });
+      waterRwySetAnglePhotoStatus_('Photo storage incomplete; see draft status.');
+      _waterSurveyDraftStatus_('Photo not saved to draft: ' + (e && e.message ? e.message : 'storage error'), true);
+    } finally {
+      waterSurveyPhotoBusy--;
+      if (st === waterRunwaySurveyState) waterRwyRenderPendingPhoto_();
+    }
+  }
+
+  function waterRwyPhotoRef_(record) {
+    return { id: record.id, name: record.name, source: record.source, status: 'saved locally',
+      takenAt: record.capturedAt, location: record.location, direction: record.direction,
+      runwayPair: record.association.runwayPair, measurementId: record.association.measurementId };
+  }
+
+  function waterRwyRenderPendingPhoto_() {
+    const button = document.getElementById('water-rwy-view-pending-photo');
+    if (button) button.style.display = waterRunwaySurveyState.pendingAnglePhoto && waterRunwaySurveyState.pendingAnglePhoto.id ? '' : 'none';
+    const cancel = document.getElementById('water-rwy-cancel-photo-intent');
+    if (cancel) cancel.style.display = waterRunwaySurveyState.pendingPhotoIntent ? '' : 'none';
+  }
+
+  function waterRwyCancelPhotoIntent_() {
+    const st = waterRunwaySurveyState;
+    if (waterSurveyPhotoBusy || !st.pendingPhotoIntent) return;
+    if (!window.confirm('Cancel this interrupted photo? Any stored image will remain on this device but will no longer be linked to this draft.')) return;
+    const intent = st.pendingPhotoIntent;
+    st.pendingPhotoIntent = null;
+    if (!_waterSurveySaveDraft_()) {
+      st.pendingPhotoIntent = intent;
+      return;
+    }
+    waterRwySetAnglePhotoStatus_('Interrupted photo cancelled.');
+    waterRwyRenderPendingPhoto_();
+  }
+
+  async function waterRwyRecoverPhoto_() {
+    const st = waterRunwaySurveyState, intent = st.pendingPhotoIntent;
+    if (!intent || !st.surveyDraftId || waterSurveySubmission) return;
+    waterSurveyPhotoBusy++;
+    try {
+      const actor = _waterSurveyDraftActor_();
+      const records = await window.surveyPhotoStorage.list(st.surveyDraftId);
+      const matches = records.filter(record => record.source === 'water_angle' && record.association &&
+        JSON.stringify(record.association) === JSON.stringify(intent) &&
+        record.location === intent.location && record.direction === intent.direction);
+      if (!waterSurveyDraftOpen || st !== waterRunwaySurveyState || _waterSurveyDraftActor_() !== actor) return;
+      if (matches.length !== 1 || st.pendingAnglePhoto) throw new Error('Pending photo could not be uniquely recovered; the draft and any stored photos were preserved.');
+      const verified = await window.surveyPhotoStorage.read(matches[0].id);
+      if (!waterSurveyDraftOpen || st !== waterRunwaySurveyState || _waterSurveyDraftActor_() !== actor ||
+          localStorage.getItem(_waterSurveyDraftKey_(actor)) !== waterSurveyDraftRaw) throw new Error('Draft changed during photo recovery.');
+      st.pendingAnglePhoto = waterRwyPhotoRef_(verified);
+      st.pendingPhotoIntent = null;
+      if (!_waterSurveySaveDraft_()) {
+        st.pendingAnglePhoto = null;
+        st.pendingPhotoIntent = intent;
+        throw new Error('Recovered photo reference could not be saved.');
+      }
+      waterRwySetAnglePhotoStatus_('Recovered photo saved locally: ' + verified.name);
+      waterRwyRenderPendingPhoto_();
+      _waterSurveyDraftStatus_('Recovered pending photo. Photo synchronization is not yet available.', false);
+    } catch (error) {
+      if (st === waterRunwaySurveyState) waterRwySetAnglePhotoStatus_('Photo recovery incomplete; reopen to retry or cancel the interrupted photo.');
+      _waterSurveyDraftStatus_('Photo recovery incomplete: ' + error.message, true);
+    } finally {
+      waterSurveyPhotoBusy--;
+      if (st === waterRunwaySurveyState) waterRwyRenderPendingPhoto_();
+    }
+  }
+
+  async function waterRwyOpenPhoto_(index) {
+    const st = waterRunwaySurveyState;
+    const photo = index < 0 ? st.pendingAnglePhoto : st.captures[index] && st.captures[index].photo;
+    if (!photo || !photo.id) return;
+    const viewer = window.open('', '_blank');
+    try {
+      if (!viewer) throw new Error('Allow popups to view the photo.');
+      const record = await window.surveyPhotoStorage.read(photo.id);
+      if (record.draftId !== st.surveyDraftId || record.location !== photo.location ||
+          record.direction !== photo.direction || !record.association ||
+          record.association.measurementId !== photo.measurementId) throw new Error('Photo association does not match this survey.');
+      const url = URL.createObjectURL(record.blob);
+      viewer.document.title = record.name;
+      const image = viewer.document.createElement('img');
+      image.src = url;
+      image.style.maxWidth = '100%';
+      viewer.document.body.appendChild(image);
+      viewer.addEventListener('unload', () => URL.revokeObjectURL(url));
+    } catch (error) {
+      if (viewer) viewer.close();
+      _waterSurveyDraftStatus_('Photo could not be opened: ' + error.message, true);
     }
   }
 
@@ -34818,6 +34925,10 @@ async function readOfflineMissionPackage_() {
 
   function submitWaterRunwaySurvey() {
     const st = waterRunwaySurveyState;
+    if (waterSurveyPhotoBusy || st.pendingPhotoIntent) {
+      _waterSurveySubmissionStatus_('Wait for photo storage or recovery before submitting.', true);
+      return;
+    }
     if (waterSurveySubmission) {
       _waterSurveyQueueSavedSubmission_();
       return;

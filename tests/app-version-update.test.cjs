@@ -6,6 +6,7 @@ const vm = require('node:vm');
 
 const root = path.join(__dirname, '..');
 test('shell installation does not force activation or remove flight data', async () => {
+  assert.match(fs.readFileSync(path.join(root, 'service-worker.js'), 'utf8'), /flightdeck-shell-v37/);
   const handlers = {};
   const added = [];
   let skipped = 0;
@@ -33,7 +34,7 @@ test('shell installation does not force activation or remove flight data', async
 
 test('frontend explicitly identifies its build and offers non-reloading update check', () => {
   const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
-  assert.match(html, /Application: flightdeck-2027\.01\.02\.3/);
+  assert.match(html, /Application: flightdeck-2027\.01\.02\.4/);
   assert.match(html, /CHECK APP UPDATE/);
   const fn = html.slice(html.indexOf('async function checkOfflineShellUpdate_()'), html.indexOf('function _flightRecoveryMessage_'));
   assert.match(fn, /registration\.update\(\)/);
