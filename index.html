@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.02.1 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.02.2 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -32838,10 +32838,11 @@ async function readOfflineMissionPackage_() {
           <div id="water-rwy-feature-list" style="font-size:0.8rem; color:#555;">No features captured.</div>
           <div style="display:flex; justify-content:flex-end; gap:8px;">
             <span id="water-rwy-draft-status" role="status" style="align-self:center; font-size:0.78rem;"></span>
-            <button class="btn-flat" onclick="waterRwyDiscardDraft()">Discard draft</button>
+            <button class="btn-flat" onclick="waterRwyDiscardDraft()">Discard / Start New</button>
             <button class="btn-flat" onclick="closeWaterRunwaySurveyTool()">Cancel</button>
             <button class="btn green darken-3" id="water-rwy-submit" onclick="submitWaterRunwaySurvey()">SUBMIT FOR REVIEW</button>
           </div>
+          <div id="water-rwy-sync-status" role="status" style="font-size:0.78rem;"></div>
         </div>
       </div>
     </div>
@@ -34028,6 +34029,7 @@ async function readOfflineMissionPackage_() {
   let waterSurveyDraftTimer = null;
   let waterSurveyDraftOpen = false;
   let waterSurveyDraftListeners = false;
+  let waterSurveySubmission = null;
 
   function _waterSurveyDraftActor_() {
     const saved = window.__PWA_TOOL_PACKAGE_ACTOR__?.() || '';
@@ -34065,6 +34067,10 @@ async function readOfflineMissionPackage_() {
       if (localStorage.getItem(key) !== waterSurveyDraftRaw) {
         throw new Error('The saved draft changed in another tab. Close that tab and reopen this survey.');
       }
+      if (waterSurveySubmission && waterSurveyDraftRaw !== null && JSON.parse(waterSurveyDraftRaw).submission) {
+        _waterSurveyDraftStatus_('Submitted snapshot preserved. Further changes are not saved.', false);
+        return true;
+      }
       const state = JSON.parse(JSON.stringify(waterRunwaySurveyState));
       state.gps.watchId = null;
       state.gps.tracking = false;
@@ -34074,6 +34080,7 @@ async function readOfflineMissionPackage_() {
           if (element.id && element.type !== 'file') inputs[element.id] = element.value;
         });
       const raw = JSON.stringify({ version: 1, actor: actor, savedAt: new Date().toISOString(), state: state, inputs: inputs,
+        submission: waterSurveySubmission,
         createPanelOpen: document.getElementById('water-rwy-create-panel').style.display !== 'none' });
       localStorage.setItem(key, raw);
       waterSurveyDraftRaw = raw;
@@ -34129,6 +34136,18 @@ async function readOfflineMissionPackage_() {
   }
 
   function waterRwyDiscardDraft() {
+    if (waterSurveySubmission) {
+      try {
+        const status = window.getSurveyToolStatus(waterSurveySubmission.id);
+        if (!status || status.status !== 'persisted') {
+          _waterSurveySubmissionStatus_('The submission is not verified; the draft must be preserved.', true);
+          return;
+        }
+      } catch (error) {
+        _waterSurveySubmissionStatus_('Cannot verify submission: ' + error.message, true);
+        return;
+      }
+    }
     if (!window.confirm('Discard this water runway survey draft? This cannot be undone.')) return;
     try {
       if (waterSurveyDraftActor) {
@@ -34139,6 +34158,7 @@ async function readOfflineMissionPackage_() {
         localStorage.removeItem(key);
       }
       waterSurveyDraftRaw = null;
+      waterSurveySubmission = null;
       waterSurveyDraftOpen = false;
       clearInterval(waterSurveyDraftTimer);
       waterRwyStopGps(true);
@@ -34182,6 +34202,11 @@ async function readOfflineMissionPackage_() {
               !Array.isArray(draft.state.features) || !draft.inputs || typeof draft.inputs !== 'object') {
             throw new Error('The saved draft is invalid; it has been preserved.');
           }
+          if (draft.submission && (!/^[a-zA-Z0-9_-]{16,100}$/.test(draft.submission.id || '') ||
+              !draft.submission.payload || typeof draft.submission.payload !== 'object' ||
+              Array.isArray(draft.submission.payload))) {
+            throw new Error('Saved submission is invalid; it has been preserved.');
+          }
         }
       }
     } catch (error) {
@@ -34189,6 +34214,8 @@ async function readOfflineMissionPackage_() {
       console.error('Water survey draft unavailable:', error);
       return;
     }
+    waterSurveySubmission = raw !== null ? JSON.parse(raw).submission || null : null;
+    _waterSurveySetSubmissionLock_(false);
     _waterRwyResetState_();
     modal.style.display = 'block';
 
@@ -34228,6 +34255,8 @@ async function readOfflineMissionPackage_() {
         waterSurveyDraftListeners = true;
       }
       waterSurveyDraftTimer = setInterval(_waterSurveySaveDraft_, 4000);
+      if (waterSurveySubmission) _waterSurveyQueueSavedSubmission_();
+      else _waterSurveySubmissionStatus_('', false);
     } catch (error) {
       modal.style.display = 'none';
       console.error('Water survey draft restore failed:', error);
@@ -34722,8 +34751,82 @@ async function readOfflineMissionPackage_() {
     document.body.appendChild(modal);
   }
 
+  function _waterSurveySubmissionStatus_(message, error) {
+    const element = document.getElementById('water-rwy-sync-status');
+    if (element) {
+      element.textContent = message;
+      element.style.color = error ? '#b71c1c' : '#1b5e20';
+    }
+    if (error) console.error('Water survey submission:', message);
+  }
+
+  function _waterSurveySetSubmissionLock_(locked) {
+    document.querySelectorAll('#water-rwysurvey-modal button, #water-rwysurvey-modal input, #water-rwysurvey-modal select, #water-rwysurvey-modal textarea')
+      .forEach(function(element) {
+        const action = element.getAttribute('onclick') || '';
+        if (element.id === 'water-rwy-submit' || /^(closeWaterRunwaySurveyTool|waterRwyDiscardDraft)\(/.test(action)) return;
+        if (locked && !element.hasAttribute('data-water-submission-disabled')) {
+          element.setAttribute('data-water-submission-disabled', element.disabled ? '1' : '0');
+          element.disabled = true;
+        } else if (!locked && element.hasAttribute('data-water-submission-disabled')) {
+          element.disabled = element.getAttribute('data-water-submission-disabled') === '1';
+          element.removeAttribute('data-water-submission-disabled');
+        }
+      });
+  }
+
+  function _waterSurveyShowSubmissionStatus_() {
+    if (!waterSurveyDraftOpen || !waterSurveySubmission) return;
+    try {
+      const status = window.getSurveyToolStatus(waterSurveySubmission.id);
+      const labels = {
+        pending: 'Saved locally; waiting for synchronization. Further changes will not be saved.',
+        retry: 'Synchronization not confirmed; the same submission will be retried.',
+        'waiting-for-registration': 'Waiting for verified runway registration.',
+        conflict: 'Synchronization conflict; review required.',
+        rejected: 'Synchronization rejected; review required.',
+        persisted: 'Submitted for Supervisor Review. This does not approve the runway.'
+      };
+      _waterSurveySubmissionStatus_(status ? (labels[status.status] || 'Synchronization status: ' + status.status) +
+        (status.error ? ' ' + status.error : '') : 'Saved locally; submission has not yet been queued.',
+        !!status && (status.status === 'conflict' || status.status === 'rejected'));
+    } catch (error) {
+      _waterSurveySubmissionStatus_('Submission status unavailable: ' + error.message, true);
+    }
+  }
+  window.addEventListener('pwa-tool-receipt-verified', _waterSurveyShowSubmissionStatus_);
+  window.addEventListener('pwa-tool-registration-changed', _waterSurveyShowSubmissionStatus_);
+
+  function _waterSurveyQueueSavedSubmission_() {
+    try {
+      if (!waterSurveyDraftOpen || !_waterSurveySaveDraft_()) throw new Error('Save the draft before queueing.');
+      const saved = JSON.parse(waterSurveyDraftRaw || 'null');
+      if (!saved || !saved.submission || saved.submission.id !== waterSurveySubmission.id ||
+          JSON.stringify(saved.submission.payload) !== JSON.stringify(waterSurveySubmission.payload)) {
+        throw new Error('The saved submission does not match; the draft was preserved.');
+      }
+      if (waterRunwaySurveyState.gps.tracking) waterRwyStopGps(false);
+      _waterSurveySetSubmissionLock_(true);
+      window.enqueueSurveyToolAction(saved.submission.id, saved.submission.payload);
+      _waterSurveyShowSubmissionStatus_();
+    } catch (error) {
+      _waterSurveySubmissionStatus_('Submission not queued; the draft is preserved. Retry: ' + error.message, true);
+    }
+  }
+
   function submitWaterRunwaySurvey() {
     const st = waterRunwaySurveyState;
+    if (waterSurveySubmission) {
+      _waterSurveyQueueSavedSubmission_();
+      return;
+    }
+    if (_rwySurveyHasPhotos_(st) || Array.from(document.querySelectorAll('#water-rwysurvey-modal input[type="file"]'))
+        .some(function(input) { return input.files && input.files.length; })) {
+      if (_waterSurveySaveDraft_()) {
+        _waterSurveySubmissionStatus_('Photos and their references are preserved in the draft. Photo synchronization is not yet available; this survey cannot be submitted.', true);
+      }
+      return;
+    }
     const icao = String((document.getElementById('water-rwy-icao') || {}).value || st.icao || '').trim().toUpperCase();
     const direction = String((document.getElementById('water-rwy-direction') || {}).value || st.selectedDirection || '').trim().toUpperCase();
     const pair = String(st.selectedPair || (document.getElementById('water-rwy-existing') || {}).value || '').trim().toUpperCase();
@@ -34741,9 +34844,6 @@ async function readOfflineMissionPackage_() {
 
     const startFix = st.gps.startFix || st.midpoint || null;
     const endFix = st.gps.current || null;
-    const btn = document.getElementById('water-rwy-submit');
-    if (btn) { btn.disabled = true; btn.textContent = 'SUBMITTING...'; }
-
     const payload = {
       icao: icao,
       rwyIdent: direction,
@@ -34800,30 +34900,21 @@ async function readOfflineMissionPackage_() {
       }
     };
 
-    window.runOrQueueServerAction({
-      method: 'submitRunwaySurvey',
-      args: [payload],
-      label: 'Water runway survey ' + icao + ' ' + direction
-    }, {
-      onSuccess: function(resp) {
-        if (btn) { btn.disabled = false; btn.textContent = 'SUBMIT FOR REVIEW'; }
-        if (resp && resp.success) {
-          if (window.M) M.toast({ html: 'Water runway survey submitted', classes: 'green' });
-          closeWaterRunwaySurveyTool();
-        } else if (window.M) {
-          M.toast({ html: (resp && resp.error) ? resp.error : 'Submit failed', classes: 'red' });
-        }
-      },
-      onQueued: function() {
-        if (btn) { btn.disabled = false; btn.textContent = 'SUBMIT FOR REVIEW'; }
-        if (window.M) M.toast({ html: 'Offline: water survey queued', classes: 'orange' });
-        closeWaterRunwaySurveyTool();
-      },
-      onFailure: function(err) {
-        if (btn) { btn.disabled = false; btn.textContent = 'SUBMIT FOR REVIEW'; }
-        if (window.M) M.toast({ html: 'Submit failed: ' + (err && err.message ? err.message : String(err)), classes: 'red' });
+    try {
+      if (st.registrationOperationId) {
+        const registrations = window.getLocalWaterRunwayRegistrations().filter(function(entry) {
+          return entry.operation.id === st.registrationOperationId;
+        });
+        if (registrations.length !== 1) throw new Error('The original local runway registration is unavailable or ambiguous.');
+        const original = registrations[0].operation;
+        payload.registrationOperation = { id: original.id, method: original.method, args: original.args,
+          flightLegId: original.flightLegId, actorKey: original.actorKey, queuedAt: original.queuedAt };
       }
-    });
+      waterSurveySubmission = { id: 'tool_' + crypto.randomUUID(), payload: JSON.parse(JSON.stringify(payload)) };
+      _waterSurveyQueueSavedSubmission_();
+    } catch (error) {
+      _waterSurveySubmissionStatus_('Submission could not be saved: ' + error.message, true);
+    }
   }
 
   window.runwaySurveyToolState = {
