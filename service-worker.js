@@ -1,4 +1,4 @@
-const CACHE_NAME = 'flightdeck-shell-v35';
+const CACHE_NAME = 'flightdeck-shell-v36';
 const ASSETS = [
   './index.html',
   './manifest.json',
@@ -9,6 +9,7 @@ const ASSETS = [
   './tool-coordinates.js',
   './tool-sync.js',
   './offline-manuals.js',
+  './survey-photo-storage.js',
   './inclinometer_hud_standalone.html',
   './material-icons.css',
   './material-icons.ttf',

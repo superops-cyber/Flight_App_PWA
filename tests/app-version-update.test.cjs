@@ -24,6 +24,7 @@ test('shell installation does not force activation or remove flight data', async
   handlers.install({ waitUntil: promise => { install = promise; } });
   await install;
   assert.ok(added.length);
+  assert.ok(added.some(request => request.url === 'https://example.test/app/survey-photo-storage.js'));
   assert.equal(skipped, 0);
   let activate;
   handlers.activate({ waitUntil: promise => { activate = promise; } });
@@ -32,7 +33,7 @@ test('shell installation does not force activation or remove flight data', async
 
 test('frontend explicitly identifies its build and offers non-reloading update check', () => {
   const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
-  assert.match(html, /Application: flightdeck-2027\.01\.02\.2/);
+  assert.match(html, /Application: flightdeck-2027\.01\.02\.3/);
   assert.match(html, /CHECK APP UPDATE/);
   const fn = html.slice(html.indexOf('async function checkOfflineShellUpdate_()'), html.indexOf('function _flightRecoveryMessage_'));
   assert.match(fn, /registration\.update\(\)/);

@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.02.2 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.02.3 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -791,6 +791,7 @@ function flightCrewPOB(mission, leg) {
   <script src="./tool-coordinates.js"></script>
   <script src="./tool-sync.js"></script>
   <script src="./offline-manuals.js"></script>
+  <script src="./survey-photo-storage.js"></script>
   <script>
 
     // PWA HTTP bridge. Expose the google.script.run compatibility facade
@@ -33862,14 +33863,15 @@ async function readOfflineMissionPackage_() {
 
     if (hudDataUrl) {
       try {
-        const obsCtx = _rwsSurveyObstacleContextFromUi_();
-        const forcedFileName = _rwsSurveyBuildObstaclePhotoName_(obsCtx);
+        const obsCtx = _rwySurveyObstacleContextFromUi_();
+        const forcedFileName = _rwySurveyBuildObstaclePhotoName_(obsCtx);
         const file = _rwyDataUrlToFile_(hudDataUrl, forcedFileName);
-        const refs = await _rwsSurveyUploadSelectedPhotos_([file], 'obstacle-angle', { forcedFileName: forcedFileName });
+        const refs = await _rwySurveyUploadSelectedPhotos_([file], 'obstacle-angle', { forcedFileName: forcedFileName, association: obsCtx });
         const photo = Array.isArray(refs) && refs.length ? refs[0] : null;
         if (photo) {
           runwaySurveyToolState.ui.obstaclePhoto = photo;
-          _rwsSurveyObstaclePhotoStatusText_();
+          _rwySurveyObstaclePhotoStatusText_();
+          _rwySurveySavePartialDraft_();
         }
       } catch (e) {
         if (window.M) M.toast({ html: 'HUD photo capture failed — take photo manually', classes: 'orange' });
@@ -35019,6 +35021,7 @@ async function readOfflineMissionPackage_() {
   let runwaySurveyDraftOpen = false;
   let runwaySurveyDraftListeners = false;
   let runwaySurveySubmission = null;
+  let runwaySurveyPhotoSavesPending = 0;
 
   function _rwySurveyDraftActor_() {
     const saved = window.__PWA_TOOL_PACKAGE_ACTOR__?.() || '';
@@ -35772,10 +35775,12 @@ async function readOfflineMissionPackage_() {
       if (!files.length) return;
       const ctx = _rwySurveyObstacleContextFromUi_();
       const forcedName = _rwySurveyBuildObstaclePhotoName_(ctx);
-      _rwySurveyUploadSelectedPhotos_(files.slice(0, 1), 'obstacle-angle', { forcedFileName: forcedName }).then(function(localRefs) {
+      _rwySurveyUploadSelectedPhotos_(files.slice(0, 1), 'obstacle-angle', { forcedFileName: forcedName, association: ctx }).then(function(localRefs) {
         const photo = Array.isArray(localRefs) && localRefs.length ? localRefs[0] : null;
+        if (!photo) return;
         runwaySurveyToolState.ui.obstaclePhoto = photo;
         _rwySurveyObstaclePhotoStatusText_();
+        _rwySurveySavePartialDraft_();
         if (runwaySurveyToolState.ui.pendingObstacleSaveAfterPhoto) {
           runwaySurveyToolState.ui.pendingObstacleSaveAfterPhoto = false;
           addRunwaySurveyObstacleAngle();
@@ -36107,78 +36112,117 @@ async function readOfflineMissionPackage_() {
     const rwy = String(state.rwyIdent || '').trim().toUpperCase();
     const opts = options && typeof options === 'object' ? options : {};
     const createdRefs = [];
-    if (!icao) {
-      if (window.M) M.toast({ html: 'Select airport first', classes: 'orange' });
+    if (!icao || !rwy) {
+      _rwySurveyDraftStatus_('Select an airport and runway before saving photos.', true);
       return createdRefs;
     }
 
+    runwaySurveyPhotoSavesPending++;
+    try {
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       if (!file) continue;
       try {
+        const ts = new Date();
+        if (!runwaySurveyDraftOpen || runwaySurveySubmission) throw new Error('Open an editable survey draft before saving photos.');
+        const actor = _rwySurveyDraftActor_();
+        if (actor !== runwaySurveyDraftActor) throw new Error('Account changed while this survey was open.');
+        if (!state.surveyDraftId) state.surveyDraftId = 'survey_' + crypto.randomUUID();
+        const draftId = state.surveyDraftId;
+        if (!_rwySurveySavePartialDraft_()) throw new Error('Could not save the photo draft identity.');
         const rawDataUrl = await _rwySurveyReadFileAsDataUrl_(file);
         const compressedDataUrl = await _rwySurveyShrinkImageDataUrl_(rawDataUrl);
-        const parts = compressedDataUrl.split(',');
-        if (parts.length < 2) throw new Error('Invalid image data');
-        const header = parts[0] || '';
-        const mimeMatch = header.match(/data:([^;]+);base64/i);
-        const mimeType = (mimeMatch && mimeMatch[1]) ? mimeMatch[1] : 'image/jpeg';
-        const base64Data = parts[1];
-        const ts = new Date();
         const stamp = ts.toISOString().replace(/[.:]/g, '-');
         const originalName = _rwySurveyPhotoSafeName_(file.name || ('photo_' + stamp + '.jpg'));
         const rwyTag = rwy ? rwy.replace(/\//g, '-') + '_' : '';
         const fileName = String((i === 0 && opts.forcedFileName) ? opts.forcedFileName : (icao + '_' + rwyTag + stamp + '_' + originalName));
-
-        const localRef = {
-          name: fileName,
-          source: source,
-          status: 'uploading',
-          queuedAt: ts.toISOString(),
-          sizeKb: Math.round((base64Data.length * 3 / 4) / 1024)
-        };
+        if (!runwaySurveyDraftOpen || state !== runwaySurveyToolState || _rwySurveyDraftActor_() !== actor ||
+            state.surveyDraftId !== draftId || state.icao !== icao || state.rwyIdent !== rwy) throw new Error('Survey changed while processing photo.');
+        const saved = await window.surveyPhotoStorage.save({
+          draftId: draftId, location: icao, direction: rwy, source: source, name: fileName,
+          originalName: file.name || originalName, capturedAt: ts.toISOString(),
+          originalFileModifiedAt: Number.isFinite(file.lastModified) ? new Date(file.lastModified).toISOString() : '',
+          association: opts.association || null
+        }, _rwyDataUrlToFile_(compressedDataUrl, fileName));
+        if (!runwaySurveyDraftOpen || state !== runwaySurveyToolState || _rwySurveyDraftActor_() !== actor ||
+            state.surveyDraftId !== draftId || state.icao !== icao || state.rwyIdent !== rwy || runwaySurveySubmission) {
+          throw new Error('Survey changed; the photo remains stored for recovery.');
+        }
+        const localRef = _rwySurveyStoredPhotoRef_(saved);
         state.photos.push(localRef);
-        createdRefs.push(localRef);
         renderRunwaySurveyPhotoList();
-
-        window.runOrQueueServerAction({
-          method: 'uploadRunwaySurveyPhoto',
-          args: [{
-            icao: icao,
-            rwyIdent: rwy,
-            fileName: fileName,
-            mimeType: mimeType,
-            base64Data: base64Data,
-            source: source,
-            takenAt: ts.toISOString()
-          }],
-          label: 'Runway photo ' + icao + ' ' + rwy
-        }, {
-          onSuccess: function(resp) {
-            localRef.status = 'uploaded';
-            localRef.fileId = resp && resp.fileId ? String(resp.fileId) : '';
-            localRef.url = resp && resp.url ? String(resp.url) : '';
-            localRef.folderUrl = resp && resp.folderUrl ? String(resp.folderUrl) : '';
-            renderRunwaySurveyPhotoList();
-            if (window.M) M.toast({ html: 'Photo uploaded', classes: 'green' });
-          },
-          onQueued: function() {
-            localRef.status = 'queued';
-            renderRunwaySurveyPhotoList();
-            if (window.M) M.toast({ html: 'Offline: photo queued for sync', classes: 'orange' });
-          },
-          onFailure: function(err) {
-            localRef.status = 'failed';
-            localRef.error = err && err.message ? String(err.message) : String(err || 'Upload failed');
-            renderRunwaySurveyPhotoList();
-            if (window.M) M.toast({ html: 'Photo upload failed', classes: 'red' });
-          }
-        });
+        if (!_rwySurveySavePartialDraft_()) throw new Error('Photo stored, but draft reference was not saved; reopen the draft to recover it.');
+        createdRefs.push(localRef);
+        _rwySurveyDraftStatus_('Photo saved locally. Photo synchronization is not yet available; browser storage may be removed under storage pressure.', false);
       } catch (e) {
-        if (window.M) M.toast({ html: 'Photo skipped: ' + (e && e.message ? e.message : 'read error'), classes: 'orange' });
+        const message = 'Photo not saved to draft: ' + (e && e.message ? e.message : 'storage error');
+        _rwySurveyDraftStatus_(message, true);
+        if (window.M) M.toast({ html: 'Photo storage failed. See draft status.', classes: 'red' });
       }
     }
+    } finally {
+      runwaySurveyPhotoSavesPending--;
+    }
     return createdRefs;
+  }
+
+  function _rwySurveyStoredPhotoRef_(record) {
+    return { id: record.id, name: record.name, source: record.source, status: 'saved locally',
+      queuedAt: record.capturedAt, sizeKb: Math.round(record.size / 1024),
+      association: record.association || null };
+  }
+
+  async function _rwySurveyRecoverPhotos_() {
+    const state = runwaySurveyToolState, draftId = state.surveyDraftId;
+    if (!draftId || runwaySurveySubmission) return;
+    try {
+      const actor = _rwySurveyDraftActor_();
+      const records = await window.surveyPhotoStorage.list(draftId);
+      if (!runwaySurveyDraftOpen || state !== runwaySurveyToolState || _rwySurveyDraftActor_() !== actor) return;
+      const existing = new Set(state.photos.map(photo => photo.id).filter(Boolean));
+      const missing = records.filter(record => !existing.has(record.id));
+      for (const record of missing) await window.surveyPhotoStorage.read(record.id);
+      if (!runwaySurveyDraftOpen || state !== runwaySurveyToolState || _rwySurveyDraftActor_() !== actor) return;
+      missing.forEach(record => {
+        const ref = _rwySurveyStoredPhotoRef_(record);
+        state.photos.push(ref);
+      });
+      let restoredObstacle = false;
+      if (!state.ui.obstaclePhoto) {
+        const linked = new Set(state.obstacleAngles50m.map(item => item && item.photo && item.photo.id).filter(Boolean));
+        const pending = records.filter(record => record.source === 'obstacle-angle' && !linked.has(record.id)).pop();
+        if (pending) {
+          state.ui.obstaclePhoto = state.photos.find(photo => photo.id === pending.id);
+          restoredObstacle = !!state.ui.obstaclePhoto;
+        }
+      }
+      if (!missing.length && !restoredObstacle) return;
+      renderRunwaySurveyPhotoList();
+      _rwySurveyObstaclePhotoStatusText_();
+      if (_rwySurveySavePartialDraft_()) _rwySurveyDraftStatus_('Recovered locally stored photos. Photo synchronization is not yet available.', false);
+    } catch (error) {
+      _rwySurveyDraftStatus_('Photo recovery failed: ' + error.message, true);
+    }
+  }
+
+  async function openRunwaySurveyLocalPhoto(i) {
+    const photo = runwaySurveyToolState.photos[i];
+    if (!photo || !photo.id) return;
+    const viewer = window.open('', '_blank');
+    try {
+      if (!viewer) throw new Error('Allow popups to view the photo.');
+      const record = await window.surveyPhotoStorage.read(photo.id);
+      const url = URL.createObjectURL(record.blob);
+      viewer.document.title = record.name;
+      const image = viewer.document.createElement('img');
+      image.src = url;
+      image.style.maxWidth = '100%';
+      viewer.document.body.appendChild(image);
+      viewer.addEventListener('unload', () => URL.revokeObjectURL(url));
+    } catch (error) {
+      if (viewer) viewer.close();
+      _rwySurveyDraftStatus_('Photo could not be opened: ' + error.message, true);
+    }
   }
 
   function renderRunwaySurveyPhotoList() {
@@ -36200,19 +36244,27 @@ async function readOfflineMissionPackage_() {
     el.innerHTML = items.map(function(p, idx) {
       const status = String(p && p.status || 'pending').toLowerCase();
       const url = String(p && p.url || '');
-      const openLink = url ? '<a href="' + url + '" target="_blank" rel="noopener" style="margin-left:8px; color:#1565c0; text-decoration:underline;">open</a>' : '';
+      const openLink = p && p.id ? '<button type="button" onclick="openRunwaySurveyLocalPhoto(' + idx + ')">View offline</button>' :
+        (url ? '<a href="' + url + '" target="_blank" rel="noopener" style="margin-left:8px; color:#1565c0; text-decoration:underline;">open</a>' : '');
       return '<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:4px; padding:5px 8px; border:1px solid #dbe7f3; border-radius:6px; background:#f7fbff; font-size:0.8rem;">'
         + '<span><b>Photo ' + (idx + 1) + '</b> · ' + Math.max(0, Number(p && p.sizeKb || 0)) + 'KB · <span style="color:' + badgeColor(status) + '; font-weight:800;">' + status.toUpperCase() + '</span>' + openLink + '</span>'
         + '<button onclick="removeRunwaySurveyPhoto(' + idx + ')" style="border:none; background:none; color:#d32f2f; cursor:pointer;">✕</button></div>';
     }).join('');
   }
 
-  function removeRunwaySurveyPhoto(i) {
+  async function removeRunwaySurveyPhoto(i) {
     const arr = runwaySurveyToolState.photos;
     if (!Array.isArray(arr)) return;
     if (i < 0 || i >= arr.length) return;
+    try {
+      if (arr[i].id) await window.surveyPhotoStorage.remove(arr[i].id);
+    } catch (error) {
+      _rwySurveyDraftStatus_('Photo not removed: ' + error.message, true);
+      return;
+    }
     arr.splice(i, 1);
     renderRunwaySurveyPhotoList();
+    _rwySurveySavePartialDraft_();
   }
 
   function copyRunwaySurveyDebugLog() {
@@ -36612,6 +36664,7 @@ async function readOfflineMissionPackage_() {
     renderRunwaySurveySlopeCaptureUi();
     renderRunwaySurveyMeasureTool();
     renderRunwaySurveyActionButtons();
+    _rwySurveyRecoverPhotos_();
     if (runwaySurveySubmission) _rwySurveyQueueSavedSubmission_();
     else _rwySurveySubmissionStatus_('', false);
   }
@@ -37789,6 +37842,12 @@ async function readOfflineMissionPackage_() {
     }
     const obsCtx = _rwySurveyObstacleContextFromUi_();
     const photoRef = runwaySurveyToolState.ui && runwaySurveyToolState.ui.obstaclePhoto ? runwaySurveyToolState.ui.obstaclePhoto : null;
+    if (photoRef && photoRef.association &&
+        (photoRef.association.fromThreshold !== obsCtx.fromThreshold ||
+         photoRef.association.checkpointDistanceM !== obsCtx.checkpointDistanceM)) {
+      _rwySurveyDraftStatus_('The selected photo belongs to a different obstacle checkpoint. Select the original checkpoint or capture another photo.', true);
+      return;
+    }
     runwaySurveyToolState.obstacleAngles50m.push({
       type: obstacleType,
       angleDeg: isFinite(a) ? a : null,
@@ -37800,6 +37859,7 @@ async function readOfflineMissionPackage_() {
       checkpointDistanceM: Number(obsCtx.checkpointDistanceM || 50),
       notes: notes,
       photo: photoRef ? {
+        id: String(photoRef.id || ''),
         name: String(photoRef.name || ''),
         status: String(photoRef.status || ''),
         url: String(photoRef.url || ''),
@@ -38085,6 +38145,10 @@ async function readOfflineMissionPackage_() {
 
   function submitRunwaySurveyTool() {
     const state = runwaySurveyToolState;
+    if (runwaySurveyPhotoSavesPending) {
+      _rwySurveySubmissionStatus_('Wait for photo storage to finish before submitting the survey.', true);
+      return;
+    }
     if (runwaySurveySubmission) {
       _rwySurveyQueueSavedSubmission_();
       return;
