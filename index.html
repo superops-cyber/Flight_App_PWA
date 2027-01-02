@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.01.3 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.01.4 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -32943,8 +32943,10 @@ async function readOfflineMissionPackage_() {
             <textarea id="rwysurvey-notes" placeholder="Pilot notes" style="box-sizing:border-box; border:1px solid #ddd; border-radius:6px;"></textarea>
             <div class="rwyhc-notes-actions">
               <button id="rwysurvey-submit-btn" class="btn blue darken-3" onclick="submitRunwaySurveyTool()">SUBMIT</button>
+              <button class="btn-flat" onclick="discardRunwaySurveyDraft()">Discard draft</button>
               <button class="rwyhc-cancel" onclick="closeRunwaySurveyTool()" style="border:1px solid #cfd8dc; background:#fff; border-radius:6px; padding:8px 10px; font-weight:700;">Cancel</button>
             </div>
+            <div id="rwysurvey-draft-status" role="status" style="font-size:0.78rem;"></div>
           </div>
         </div>
       </div>
@@ -34942,8 +34944,35 @@ async function readOfflineMissionPackage_() {
   };
 
   const RWY_SURVEY_DRAFT_KEY = 'mba_runway_survey_partial_v1';
+  const RWY_SURVEY_BOUND_DRAFT_PREFIX = 'mba_runway_survey_draft_v2:';
+  const runwaySurveyInitialState = JSON.stringify(runwaySurveyToolState);
   let runwaySurveyDraftTimer = null;
   let runwaySurveySkipDraftSaveOnClose = false;
+  let runwaySurveyDraftActor = '';
+  let runwaySurveyDraftRaw = null;
+  let runwaySurveyDraftOpen = false;
+  let runwaySurveyDraftListeners = false;
+
+  function _rwySurveyDraftActor_() {
+    const saved = window.__PWA_TOOL_PACKAGE_ACTOR__?.() || '';
+    const current = window.__PWA_OAUTH_ACTOR_KEY__?.() || '';
+    if (!saved) throw new Error('Download an authenticated reference package to save a draft.');
+    if (current && current !== saved) throw new Error('The signed-in account does not match the saved package.');
+    return saved;
+  }
+
+  function _rwySurveyDraftKey_(actor) {
+    return RWY_SURVEY_BOUND_DRAFT_PREFIX + encodeURIComponent(actor);
+  }
+
+  function _rwySurveyDraftStatus_(message, error) {
+    const status = document.getElementById('rwysurvey-draft-status');
+    if (status) {
+      status.textContent = message;
+      status.style.color = error ? '#b71c1c' : '#1b5e20';
+    }
+    if (error) console.error('Land survey draft:', message);
+  }
 
   function _rwySurveyCloneJson_(value, fallback) {
     try {
@@ -35007,35 +35036,82 @@ async function readOfflineMissionPackage_() {
   }
 
   function _rwySurveySavePartialDraft_() {
+    if (!runwaySurveyDraftOpen) return true;
     try {
-      const snapshot = _rwySurveyBuildDraftSnapshot_();
-      if (!_rwySurveyDraftHasProgress_(snapshot)) return;
-      localStorage.setItem(RWY_SURVEY_DRAFT_KEY, JSON.stringify(snapshot));
+      const actor = _rwySurveyDraftActor_();
+      if (!runwaySurveyDraftActor) {
+        if (localStorage.getItem(_rwySurveyDraftKey_(actor)) !== null) throw new Error('A saved draft already exists for this account.');
+        runwaySurveyDraftActor = actor;
+      }
+      if (actor !== runwaySurveyDraftActor) throw new Error('Account changed while this survey was open.');
+      const key = _rwySurveyDraftKey_(actor);
+      if (localStorage.getItem(key) !== runwaySurveyDraftRaw) throw new Error('The saved draft changed in another tab.');
+      const state = JSON.parse(JSON.stringify(runwaySurveyToolState));
+      state.gps.watchId = null;
+      state.gps.tracking = false;
+      state.gps.paused = false;
+      if (state.capture) {
+        state.capture.pending = false;
+        state.capture.timerId = null;
+      }
+      const inputs = {};
+      document.querySelectorAll('#rwysurvey-modal input, #rwysurvey-modal select, #rwysurvey-modal textarea')
+        .forEach(function(element) {
+          if (element.id && element.type !== 'file') inputs[element.id] = element.value;
+        });
+      const snapshot = { version: 2, actor: actor, savedAt: new Date().toISOString(), state: state, inputs: inputs };
+      const raw = JSON.stringify(snapshot);
+      localStorage.setItem(key, raw);
+      runwaySurveyDraftRaw = raw;
+      _rwySurveyDraftStatus_('Draft saved on this device.' +
+        (localStorage.getItem(RWY_SURVEY_DRAFT_KEY) !== null ? ' Legacy unbound draft preserved separately.' : ''), false);
       _rwySurveyUpdateRestoreButton_();
-    } catch (e) {}
-  }
-
-  function _rwySurveyLoadPartialDraft_() {
-    try {
-      const raw = localStorage.getItem(RWY_SURVEY_DRAFT_KEY);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object') return null;
-      return parsed;
-    } catch (e) {
-      return null;
+      return true;
+    } catch (error) {
+      _rwySurveyDraftStatus_('Draft not saved: ' + error.message, true);
+      return false;
     }
   }
 
+  function _rwySurveyLoadPartialDraft_() {
+    const actor = _rwySurveyDraftActor_();
+    const raw = localStorage.getItem(_rwySurveyDraftKey_(actor));
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.version !== 2 || parsed.actor !== actor || !parsed.state ||
+        !parsed.state.gps || !Array.isArray(parsed.state.gps.points) ||
+        !Array.isArray(parsed.state.features) || !Array.isArray(parsed.state.photos) ||
+        !parsed.inputs || typeof parsed.inputs !== 'object') throw new Error('Saved draft is invalid; it has been preserved.');
+    return parsed;
+  }
+
   function _rwySurveyClearPartialDraft_() {
-    try { localStorage.removeItem(RWY_SURVEY_DRAFT_KEY); } catch (e) {}
-    _rwySurveyUpdateRestoreButton_();
+    try {
+      if (!runwaySurveyDraftActor) return true;
+      const actor = _rwySurveyDraftActor_();
+      if (actor !== runwaySurveyDraftActor) throw new Error('Account changed while this survey was open.');
+      const key = _rwySurveyDraftKey_(actor);
+      if (localStorage.getItem(key) !== runwaySurveyDraftRaw) throw new Error('The saved draft changed in another tab.');
+      localStorage.removeItem(key);
+      runwaySurveyDraftRaw = null;
+      _rwySurveyUpdateRestoreButton_();
+      return true;
+    } catch (error) {
+      _rwySurveyDraftStatus_('Draft not discarded: ' + error.message, true);
+      return false;
+    }
   }
 
   function _rwySurveyUpdateRestoreButton_() {
     const btn = document.getElementById('rwysurvey-restore-btn');
     if (!btn) return;
-    const draft = _rwySurveyLoadPartialDraft_();
+    let draft;
+    try { draft = _rwySurveyLoadPartialDraft_(); }
+    catch (error) {
+      btn.disabled = true;
+      _rwySurveyDraftStatus_('Draft unavailable: ' + error.message, true);
+      return;
+    }
     btn.disabled = !draft;
     if (!draft) {
       btn.textContent = 'PULL LAST PARTIAL';
@@ -35047,6 +35123,14 @@ async function readOfflineMissionPackage_() {
 
   function _rwySurveyStartDraftAutoSave_() {
     _rwySurveyStopDraftAutoSave_();
+    if (!runwaySurveyDraftListeners) {
+      const modal = document.getElementById('rwysurvey-modal');
+      ['input', 'change', 'click'].forEach(function(type) {
+        modal.addEventListener(type, function() { setTimeout(_rwySurveySavePartialDraft_, 0); });
+      });
+      window.addEventListener('pagehide', _rwySurveySavePartialDraft_);
+      runwaySurveyDraftListeners = true;
+    }
     runwaySurveyDraftTimer = setInterval(function() {
       const modal = document.getElementById('rwysurvey-modal');
       if (!modal || modal.style.display === 'none') return;
@@ -35063,6 +35147,55 @@ async function readOfflineMissionPackage_() {
 
   function _rwySurveyApplyPartialDraft_(draft) {
     const d = draft || {};
+    if (d.version === 2) {
+      const saved = d.state;
+      const search = document.getElementById('rwysurvey-icao-search');
+      search.value = String(saved.icao || '');
+      runwaySurveyToolState.icao = String(saved.icao || '');
+      _rwySurveyOnAirportChange_(runwaySurveyToolState.icao);
+      const select = document.getElementById('rwysurvey-rwy');
+      const desired = String(saved.rwyIdent || '');
+      if (desired && !Array.from(select.options).some(option => option.value === desired)) {
+        const option = document.createElement('option');
+        option.value = desired;
+        option.textContent = desired + ' (saved draft)';
+        select.appendChild(option);
+        select.disabled = false;
+      }
+      select.value = desired;
+      window.runwaySurveyToolState = saved;
+      saved.gps.watchId = null;
+      saved.gps.tracking = false;
+      saved.gps.paused = false;
+      if (saved.gps.bestAcc == null) saved.gps.bestAcc = Infinity;
+      if (saved.capture) { saved.capture.pending = false; saved.capture.timerId = null; }
+      Object.keys(d.inputs).forEach(function(id) {
+        const element = document.getElementById(id);
+        if (element && element.closest('#rwysurvey-modal') && element.type !== 'file') {
+          if (element.tagName === 'SELECT' && d.inputs[id] &&
+              !Array.from(element.options).some(option => option.value === d.inputs[id])) {
+            const option = document.createElement('option');
+            option.value = d.inputs[id];
+            option.textContent = d.inputs[id] + ' (saved draft)';
+            element.appendChild(option);
+          }
+          element.value = d.inputs[id];
+        }
+      });
+      renderRunwaySurveyStatus();
+      renderRunwaySurveyPerimeterTally();
+      renderRunwaySurveyMarkHistory();
+      renderRunwaySurveyFeatureList();
+      renderRunwaySurveyPhotoList();
+      renderRunwaySurveyObstacleList();
+      renderRunwaySurveyA50Status();
+      renderRunwaySurveySlopeList();
+      renderRunwaySurveySlopeCaptureUi();
+      renderRunwaySurveyMeasureTool();
+      renderRunwaySurveyTrace();
+      renderRunwaySurveyActionButtons();
+      return true;
+    }
     if (!String(d.icao || '').trim() || !String(d.rwyIdent || '').trim()) {
       if (window.M) M.toast({ html: 'Saved draft is missing airport/runway', classes: 'orange' });
       return false;
@@ -35146,7 +35279,12 @@ async function readOfflineMissionPackage_() {
   }
 
   function pullLastPartialRunwaySurvey() {
-    const draft = _rwySurveyLoadPartialDraft_();
+    let draft;
+    try { draft = _rwySurveyLoadPartialDraft_(); }
+    catch (error) {
+      _rwySurveyDraftStatus_('Draft unavailable: ' + error.message, true);
+      return;
+    }
     if (!draft) {
       if (window.M) M.toast({ html: 'No saved partial runway survey found', classes: 'orange' });
       return;
@@ -35155,6 +35293,16 @@ async function readOfflineMissionPackage_() {
     if (!ok) return;
     const applied = _rwySurveyApplyPartialDraft_(draft);
     if (applied && window.M) M.toast({ html: 'Partial runway survey restored', classes: 'green' });
+  }
+
+  function discardRunwaySurveyDraft() {
+    if (!window.confirm('Discard this land runway survey draft? This cannot be undone.')) return;
+    if (!_rwySurveyClearPartialDraft_()) return;
+    runwaySurveyDraftOpen = false;
+    runwaySurveySkipDraftSaveOnClose = true;
+    closeRunwaySurveyTool();
+    window.runwaySurveyToolState = JSON.parse(runwaySurveyInitialState);
+    runwaySurveyToolState.gps.bestAcc = Infinity;
   }
 
   function _rwySurveyPerimeterDefaults_() {
@@ -36138,6 +36286,13 @@ async function readOfflineMissionPackage_() {
 
   function _rwySurveySelectAirportFromSearch_(icao) {
     const input = document.getElementById('rwysurvey-icao-search');
+    const target = String(icao || '').trim().toUpperCase();
+    if (runwaySurveyDraftOpen && runwaySurveyToolState.rwyIdent &&
+        target !== runwaySurveyToolState.icao &&
+        !window.confirm('Changing airports resets the current survey. Continue?')) {
+      if (input) input.value = runwaySurveyToolState.icao;
+      return;
+    }
     if (input) input.value = String(icao || '');
     const dropdown = document.getElementById('rwysurvey-airport-dropdown');
     if (dropdown) dropdown.style.display = 'none';
@@ -36199,6 +36354,12 @@ async function readOfflineMissionPackage_() {
     const icao = raw.split(/\s+/)[0] || '';
     if (!icao) {
       if (window.M) M.toast({ html: 'No airport selected', classes: 'orange' });
+      return;
+    }
+    if (runwaySurveyDraftOpen && runwaySurveyToolState.rwyIdent &&
+        icao !== runwaySurveyToolState.icao &&
+        !window.confirm('Changing airports resets the current survey. Continue?')) {
+      if (input) input.value = runwaySurveyToolState.icao;
       return;
     }
     runwaySurveyToolState.icao = icao;
@@ -36287,6 +36448,36 @@ async function readOfflineMissionPackage_() {
   function openRunwaySurveyTool() {
     const modal = document.getElementById('rwysurvey-modal');
     if (!modal) return;
+    if (runwaySurveyDraftOpen) {
+      try {
+        if (runwaySurveyDraftActor && _rwySurveyDraftActor_() !== runwaySurveyDraftActor) throw new Error('Account changed while this survey was open.');
+        modal.style.display = 'block';
+      } catch (error) {
+        if (window.M) M.toast({ html: 'Land survey draft unavailable: ' + error.message, classes: 'red' });
+        console.error('Land survey draft unavailable:', error);
+      }
+      return;
+    }
+    let draft = null;
+    let actorError = '';
+    try { runwaySurveyDraftActor = _rwySurveyDraftActor_(); }
+    catch (error) { runwaySurveyDraftActor = ''; actorError = error.message; }
+    try {
+      runwaySurveyDraftRaw = runwaySurveyDraftActor ? localStorage.getItem(_rwySurveyDraftKey_(runwaySurveyDraftActor)) : null;
+      if (runwaySurveyDraftRaw !== null) {
+        draft = _rwySurveyLoadPartialDraft_();
+        if (localStorage.getItem(_rwySurveyDraftKey_(runwaySurveyDraftActor)) !== runwaySurveyDraftRaw) {
+          throw new Error('The saved draft changed while opening; retry.');
+        }
+      }
+    } catch (error) {
+      console.error('Land survey draft unavailable:', error);
+      if (window.M) M.toast({ html: 'Land survey draft unavailable: ' + error.message, classes: 'red' });
+      return;
+    }
+    window.runwaySurveyToolState = JSON.parse(runwaySurveyInitialState);
+    runwaySurveyToolState.gps.bestAcc = Infinity;
+    modal.querySelectorAll('input:not([type="file"]), textarea').forEach(function(element) { element.value = ''; });
     modal.style.display = 'block';
 
     const airports = _rwySurveyRenderAirportOptions_('');
@@ -36299,8 +36490,28 @@ async function readOfflineMissionPackage_() {
     if (search) search.value = selectedIcao;
     _rwySurveyLoadSurfaceOptions_();
     _rwySurveyOnAirportChange_(selectedIcao);
+    if (draft) {
+      try {
+        if (!_rwySurveyApplyPartialDraft_(draft)) throw new Error('Could not restore the saved draft.');
+      } catch (error) {
+        modal.style.display = 'none';
+        console.error('Land survey draft restore failed:', error);
+        if (window.M) M.toast({ html: 'Land survey draft could not be restored; it was preserved.', classes: 'red' });
+        return;
+      }
+    }
+    runwaySurveyDraftOpen = true;
     _rwySurveyStartDraftAutoSave_();
     _rwySurveyUpdateRestoreButton_();
+    if (actorError) _rwySurveyDraftStatus_('Draft not saved: ' + actorError, true);
+    else {
+      try {
+        _rwySurveyDraftStatus_((draft ? 'Saved draft restored. GPS is paused.' : 'Draft will be saved on this device.') +
+          (localStorage.getItem(RWY_SURVEY_DRAFT_KEY) !== null ? ' Legacy unbound draft preserved separately.' : ''), false);
+      } catch (error) {
+        _rwySurveyDraftStatus_('Draft storage unavailable: ' + error.message, true);
+      }
+    }
     renderRunwaySurveyA50Status();
     renderRunwaySurveyFeatureList();
     renderRunwaySurveyPhotoList();
@@ -36311,7 +36522,13 @@ async function readOfflineMissionPackage_() {
   }
 
   function closeRunwaySurveyTool() {
-    if (!runwaySurveySkipDraftSaveOnClose) _rwySurveySavePartialDraft_();
+    if (!runwaySurveySkipDraftSaveOnClose && !_rwySurveySavePartialDraft_()) {
+      if (!window.confirm('The draft could not be saved. Close it in memory only? It will be lost on refresh or restart.')) return;
+      stopRunwaySurveyGps(false);
+      document.getElementById('rwysurvey-modal').style.display = 'none';
+      return;
+    }
+    runwaySurveyDraftOpen = false;
     runwaySurveySkipDraftSaveOnClose = false;
     _rwySurveyStopDraftAutoSave_();
     closeRunwayDiagramPreview();
@@ -36368,12 +36585,18 @@ async function readOfflineMissionPackage_() {
     if (!runwayChoices.length && window.M) {
       M.toast({ html: 'No runway found for this airport', classes: 'orange' });
     }
-    _rwySurveyOnRunwayChange_();
+    _rwySurveyOnRunwayChange_(true);
   }
 
-  function _rwySurveyOnRunwayChange_() {
+  function _rwySurveyOnRunwayChange_(airportChanged) {
     const rwySel = document.getElementById('rwysurvey-rwy');
     const ident = String((rwySel && rwySel.value) || '').trim().toUpperCase();
+    if (!airportChanged && runwaySurveyDraftOpen && runwaySurveyToolState.rwyIdent &&
+        ident !== runwaySurveyToolState.rwyIdent &&
+        !window.confirm('Changing runways resets the current survey. Continue?')) {
+      if (rwySel) rwySel.value = runwaySurveyToolState.rwyIdent;
+      return;
+    }
     if (!ident) {
       runwaySurveyToolState.rwyIdent = '';
       runwaySurveyToolState.startThresholdIdent = '';
@@ -37194,6 +37417,7 @@ async function readOfflineMissionPackage_() {
   }
 
   function clearRunwaySurveyTrace(keepDraft) {
+    if (!keepDraft && !window.confirm('Reset this survey and its captured measurements?')) return;
     _rwySurveyCancelPendingCapture_('Survey reset', true);
     closeRunwaySurveyFeaturePopup(true);
     closeRunwaySurveyObstaclePopup(true);
@@ -37221,7 +37445,6 @@ async function readOfflineMissionPackage_() {
     runwaySurveyToolState.widthObservations = [];
     runwaySurveyToolState.debugEvents = [];
     runwaySurveyToolState.thresholdAlerts = { thrA: { m300: false, m50: false }, thrB: { m300: false, m50: false } };
-    if (!keepDraft) _rwySurveyClearPartialDraft_();
     const widthObsEl = document.getElementById('rwysurvey-width-obs-list');
     if (widthObsEl) widthObsEl.textContent = '';
     renderRunwaySurveyStatus();
@@ -37839,8 +38062,6 @@ async function readOfflineMissionPackage_() {
       onSuccess: function(resp) {
         if (btn) { btn.disabled = false; btn.textContent = 'SUBMIT FOR SUPERVISOR REVIEW'; }
         if (resp && resp.success) {
-          runwaySurveySkipDraftSaveOnClose = true;
-          _rwySurveyClearPartialDraft_();
           if (window.M) M.toast({ html: 'Runway survey submitted for supervisor review', classes: 'green' });
           closeRunwaySurveyTool();
         } else if (window.M) {
@@ -37849,8 +38070,6 @@ async function readOfflineMissionPackage_() {
       },
       onQueued: function() {
         if (btn) { btn.disabled = false; btn.textContent = 'SUBMIT FOR SUPERVISOR REVIEW'; }
-        runwaySurveySkipDraftSaveOnClose = true;
-        _rwySurveyClearPartialDraft_();
         if (window.M) M.toast({ html: 'Offline: runway survey queued', classes: 'orange' });
         closeRunwaySurveyTool();
       },

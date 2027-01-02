@@ -67,7 +67,7 @@ class FixtureServer(http.server.SimpleHTTPRequestHandler):
         if self.path.split("?")[0] == "/service-worker.js":
             content = (root / "service-worker.js").read_text(encoding="utf-8")
             if mode["update"]:
-                content = content.replace("flightdeck-shell-v30", "flightdeck-shell-v31")
+                content = content.replace("flightdeck-shell-v31", "flightdeck-shell-v32")
             data = content.encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript")
@@ -190,7 +190,7 @@ with tempfile.TemporaryDirectory(prefix="flightapp-manuals-") as profile, sync_p
     page = context.pages[0]
     page.goto(url, wait_until="domcontentloaded")
     page.wait_for_function("typeof openAircraftDocsModal === 'function'")
-    page.wait_for_function("caches.keys().then(keys => keys.includes('flightdeck-shell-v30'))")
+    page.wait_for_function("caches.keys().then(keys => keys.includes('flightdeck-shell-v31'))")
     page.evaluate("openAircraftDocsModal()")
     page.get_by_text("Outdated", exact=False).wait_for()
     with page.expect_popup() as popup_info:
