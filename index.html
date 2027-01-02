@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.01.5 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.02.1 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -32931,10 +32931,11 @@ async function readOfflineMissionPackage_() {
             <textarea id="rwysurvey-notes" placeholder="Pilot notes" style="box-sizing:border-box; border:1px solid #ddd; border-radius:6px;"></textarea>
             <div class="rwyhc-notes-actions">
               <button id="rwysurvey-submit-btn" class="btn blue darken-3" onclick="submitRunwaySurveyTool()">SUBMIT</button>
-              <button class="btn-flat" onclick="discardRunwaySurveyDraft()">Discard draft</button>
+              <button class="btn-flat" onclick="discardRunwaySurveyDraft()">Discard / Start New</button>
               <button class="rwyhc-cancel" onclick="closeRunwaySurveyTool()" style="border:1px solid #cfd8dc; background:#fff; border-radius:6px; padding:8px 10px; font-weight:700;">Cancel</button>
             </div>
             <div id="rwysurvey-draft-status" role="status" style="font-size:0.78rem;"></div>
+            <div id="rwysurvey-sync-status" role="status" style="font-size:0.78rem;"></div>
           </div>
         </div>
       </div>
@@ -34926,6 +34927,7 @@ async function readOfflineMissionPackage_() {
   let runwaySurveyDraftRaw = null;
   let runwaySurveyDraftOpen = false;
   let runwaySurveyDraftListeners = false;
+  let runwaySurveySubmission = null;
 
   function _rwySurveyDraftActor_() {
     const saved = window.__PWA_TOOL_PACKAGE_ACTOR__?.() || '';
@@ -35020,6 +35022,13 @@ async function readOfflineMissionPackage_() {
       if (actor !== runwaySurveyDraftActor) throw new Error('Account changed while this survey was open.');
       const key = _rwySurveyDraftKey_(actor);
       if (localStorage.getItem(key) !== runwaySurveyDraftRaw) throw new Error('The saved draft changed in another tab.');
+      if (runwaySurveySubmission && runwaySurveyDraftRaw !== null) {
+        const saved = JSON.parse(runwaySurveyDraftRaw);
+        if (saved.submission) {
+          _rwySurveyDraftStatus_('Submitted snapshot preserved. Further changes are not saved; start a new survey after receipt verification.', false);
+          return true;
+        }
+      }
       const state = JSON.parse(JSON.stringify(runwaySurveyToolState));
       state.gps.watchId = null;
       state.gps.tracking = false;
@@ -35033,7 +35042,8 @@ async function readOfflineMissionPackage_() {
         .forEach(function(element) {
           if (element.id && element.type !== 'file') inputs[element.id] = element.value;
         });
-      const snapshot = { version: 2, actor: actor, savedAt: new Date().toISOString(), state: state, inputs: inputs };
+      const snapshot = { version: 2, actor: actor, savedAt: new Date().toISOString(), state: state, inputs: inputs,
+        submission: runwaySurveySubmission };
       const raw = JSON.stringify(snapshot);
       localStorage.setItem(key, raw);
       runwaySurveyDraftRaw = raw;
@@ -35056,6 +35066,9 @@ async function readOfflineMissionPackage_() {
         !parsed.state.gps || !Array.isArray(parsed.state.gps.points) ||
         !Array.isArray(parsed.state.features) || !Array.isArray(parsed.state.photos) ||
         !parsed.inputs || typeof parsed.inputs !== 'object') throw new Error('Saved draft is invalid; it has been preserved.');
+    if (parsed.submission && (!/^[a-zA-Z0-9_-]{16,100}$/.test(parsed.submission.id || '') ||
+        !parsed.submission.payload || typeof parsed.submission.payload !== 'object' ||
+        Array.isArray(parsed.submission.payload))) throw new Error('Saved submission is invalid; it has been preserved.');
     return parsed;
   }
 
@@ -35270,12 +35283,25 @@ async function readOfflineMissionPackage_() {
   }
 
   function discardRunwaySurveyDraft() {
+    if (runwaySurveySubmission) {
+      try {
+        const status = window.getSurveyToolStatus(runwaySurveySubmission.id);
+        if (!status || status.status !== 'persisted') {
+          _rwySurveySubmissionStatus_('The submission is not verified; the draft must be preserved.', true);
+          return;
+        }
+      } catch (error) {
+        _rwySurveySubmissionStatus_('Cannot verify submission: ' + error.message, true);
+        return;
+      }
+    }
     if (!window.confirm('Discard this land runway survey draft? This cannot be undone.')) return;
     if (!_rwySurveyClearPartialDraft_()) return;
     runwaySurveyDraftOpen = false;
     runwaySurveySkipDraftSaveOnClose = true;
     closeRunwaySurveyTool();
     window.runwaySurveyToolState = JSON.parse(runwaySurveyInitialState);
+    runwaySurveySubmission = null;
     runwaySurveyToolState.gps.bestAcc = Infinity;
   }
 
@@ -36450,6 +36476,8 @@ async function readOfflineMissionPackage_() {
       return;
     }
     window.runwaySurveyToolState = JSON.parse(runwaySurveyInitialState);
+    runwaySurveySubmission = draft && draft.submission ? draft.submission : null;
+    _rwySurveySetSubmissionLock_(false);
     runwaySurveyToolState.gps.bestAcc = Infinity;
     modal.querySelectorAll('input:not([type="file"]), textarea').forEach(function(element) { element.value = ''; });
     modal.style.display = 'block';
@@ -36493,6 +36521,8 @@ async function readOfflineMissionPackage_() {
     renderRunwaySurveySlopeCaptureUi();
     renderRunwaySurveyMeasureTool();
     renderRunwaySurveyActionButtons();
+    if (runwaySurveySubmission) _rwySurveyQueueSavedSubmission_();
+    else _rwySurveySubmissionStatus_('', false);
   }
 
   function closeRunwaySurveyTool() {
@@ -37885,8 +37915,96 @@ async function readOfflineMissionPackage_() {
     renderRunwaySurveySlopeList();
   }
 
+  function _rwySurveySubmissionStatus_(message, error) {
+    const element = document.getElementById('rwysurvey-sync-status');
+    if (element) {
+      element.textContent = message;
+      element.style.color = error ? '#b71c1c' : '#1b5e20';
+    }
+    if (error) console.error('Land survey submission:', message);
+  }
+
+  function _rwySurveySetSubmissionLock_(locked) {
+    document.querySelectorAll('#rwysurvey-modal button, #rwysurvey-modal input, #rwysurvey-modal select, #rwysurvey-modal textarea')
+      .forEach(function(element) {
+        const action = element.getAttribute('onclick') || '';
+        if (element.id === 'rwysurvey-submit-btn' || /^(closeRunwaySurveyTool|discardRunwaySurveyDraft)\(/.test(action)) return;
+        if (locked && !element.hasAttribute('data-submission-disabled')) {
+          element.setAttribute('data-submission-disabled', element.disabled ? '1' : '0');
+          element.disabled = true;
+        } else if (!locked && element.hasAttribute('data-submission-disabled')) {
+          element.disabled = element.getAttribute('data-submission-disabled') === '1';
+          element.removeAttribute('data-submission-disabled');
+        }
+      });
+  }
+
+  function _rwySurveyShowSubmissionStatus_() {
+    if (!runwaySurveyDraftOpen || !runwaySurveySubmission) return;
+    try {
+      const status = window.getSurveyToolStatus(runwaySurveySubmission.id);
+      const labels = {
+        pending: 'Saved locally; waiting for synchronization. Further changes will not be saved.',
+        retry: 'Synchronization not confirmed; the same submission will be retried. Further changes will not be saved.',
+        'waiting-for-registration': 'Waiting for runway registration.',
+        conflict: 'Synchronization conflict; review required.',
+        rejected: 'Synchronization rejected; review required.',
+        persisted: 'Submitted for Supervisor Review. This does not approve the runway.'
+      };
+      _rwySurveySubmissionStatus_(status ? (labels[status.status] || 'Synchronization status: ' + status.status) +
+        (status.error ? ' ' + status.error : '') : 'Saved locally; submission has not yet been queued.',
+        !!status && (status.status === 'conflict' || status.status === 'rejected'));
+    } catch (error) {
+      _rwySurveySubmissionStatus_('Submission status unavailable: ' + error.message, true);
+    }
+  }
+  window.addEventListener('pwa-tool-receipt-verified', _rwySurveyShowSubmissionStatus_);
+  window.addEventListener('pwa-tool-registration-changed', _rwySurveyShowSubmissionStatus_);
+
+  function _rwySurveyQueueSavedSubmission_() {
+    try {
+      if (!runwaySurveyDraftOpen || !_rwySurveySavePartialDraft_()) throw new Error('Save the draft before queueing.');
+      const saved = JSON.parse(runwaySurveyDraftRaw || 'null');
+      if (!saved || !saved.submission || saved.submission.id !== runwaySurveySubmission.id ||
+          JSON.stringify(saved.submission.payload) !== JSON.stringify(runwaySurveySubmission.payload)) {
+        throw new Error('The saved submission does not match; the draft was preserved.');
+      }
+      if (runwaySurveyToolState.gps.tracking) stopRunwaySurveyGps(true);
+      _rwySurveySetSubmissionLock_(true);
+      window.enqueueSurveyToolAction(saved.submission.id, saved.submission.payload);
+      _rwySurveyShowSubmissionStatus_();
+    } catch (error) {
+      _rwySurveySubmissionStatus_('Submission not queued; the draft is preserved. Retry: ' + error.message, true);
+    }
+  }
+
+  function _rwySurveyHasPhotos_(value) {
+    function hasContent(item) {
+      if (item == null || item === '' || item === false) return false;
+      if (Array.isArray(item)) return item.some(hasContent);
+      if (typeof item === 'object') return Object.values(item).some(hasContent);
+      return true;
+    }
+    if (!value || typeof value !== 'object') return false;
+    if (Array.isArray(value)) return value.some(_rwySurveyHasPhotos_);
+    return Object.keys(value).some(function(key) {
+      return (/photo/i.test(key) && hasContent(value[key])) || _rwySurveyHasPhotos_(value[key]);
+    });
+  }
+
   function submitRunwaySurveyTool() {
     const state = runwaySurveyToolState;
+    if (runwaySurveySubmission) {
+      _rwySurveyQueueSavedSubmission_();
+      return;
+    }
+    if (_rwySurveyHasPhotos_(state) || Array.from(document.querySelectorAll('#rwysurvey-modal input[type="file"]'))
+        .some(function(input) { return input.files && input.files.length; })) {
+      if (_rwySurveySavePartialDraft_()) {
+        _rwySurveySubmissionStatus_('Photos and their references are preserved in the draft. Photo synchronization is not yet available; this survey cannot be submitted.', true);
+      }
+      return;
+    }
     if (!state.icao || !state.rwyIdent) {
       if (window.M) M.toast({ html: 'Select airport and runway', classes: 'orange' });
       return;
@@ -37897,9 +38015,6 @@ async function readOfflineMissionPackage_() {
       if (window.M) M.toast({ html: 'Surface observed is required', classes: 'orange' });
       return;
     }
-
-    const btn = document.getElementById('rwysurvey-submit-btn');
-    if (btn) { btn.disabled = true; btn.textContent = 'SUBMITTING…'; }
 
     const notes = String((document.getElementById('rwysurvey-notes') || {}).value || '').trim();
     const cutdownRaw = (document.getElementById('rwysurvey-cutdown') || {}).value;
@@ -38028,30 +38143,12 @@ async function readOfflineMissionPackage_() {
       }
     };
 
-    window.runOrQueueServerAction({
-      method: 'submitRunwaySurvey',
-      args: [payload],
-      label: 'Runway survey ' + state.icao + ' RWY ' + state.rwyIdent
-    }, {
-      onSuccess: function(resp) {
-        if (btn) { btn.disabled = false; btn.textContent = 'SUBMIT FOR SUPERVISOR REVIEW'; }
-        if (resp && resp.success) {
-          if (window.M) M.toast({ html: 'Runway survey submitted for supervisor review', classes: 'green' });
-          closeRunwaySurveyTool();
-        } else if (window.M) {
-          M.toast({ html: (resp && resp.error) ? resp.error : 'Submit failed', classes: 'red' });
-        }
-      },
-      onQueued: function() {
-        if (btn) { btn.disabled = false; btn.textContent = 'SUBMIT FOR SUPERVISOR REVIEW'; }
-        if (window.M) M.toast({ html: 'Offline: runway survey queued', classes: 'orange' });
-        closeRunwaySurveyTool();
-      },
-      onFailure: function(err) {
-        if (btn) { btn.disabled = false; btn.textContent = 'SUBMIT FOR SUPERVISOR REVIEW'; }
-        if (window.M) M.toast({ html: 'Submit failed: ' + (err && err.message ? err.message : String(err)), classes: 'red' });
-      }
-    });
+    try {
+      runwaySurveySubmission = { id: 'tool_' + crypto.randomUUID(), payload: JSON.parse(JSON.stringify(payload)) };
+      _rwySurveyQueueSavedSubmission_();
+    } catch (error) {
+      _rwySurveySubmissionStatus_('Submission could not be saved: ' + error.message, true);
+    }
   }
 
   function openRunwayDiagramPreview() {
