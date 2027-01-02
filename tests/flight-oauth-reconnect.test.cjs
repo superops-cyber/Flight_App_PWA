@@ -48,4 +48,12 @@ test('authenticated reconnect rechecks readiness and emits one replay trigger pe
   assert.equal(events.filter(type => type === 'pwa-flight-sync-ready').length, 2);
   state({ authenticated: true, readiness: { ...readiness, writesEnabled: false }, message: 'read only' });
   assert.equal(window.__PWA_FLIGHT_SYNC_READY__, false);
+  state({ authenticated: true, readiness: { ...readiness,
+    capabilities: { toolSync: 1, toolRunwaySurvey: 1 }, toolSyncWritesEnabled: true }, message: 'tool ready' });
+  assert.equal(window.__PWA_TOOL_SYNC_READY__, true);
+  assert.equal(window.__PWA_TOOL_SURVEY_CAPABILITY__, true);
+  state({ authenticated: true, readiness: { ...readiness,
+    capabilities: { toolSync: 1 }, toolSyncWritesEnabled: false }, message: 'tool disabled' });
+  assert.equal(window.__PWA_TOOL_SYNC_READY__, false);
+  assert.equal(window.__PWA_TOOL_SURVEY_CAPABILITY__, false);
 });
