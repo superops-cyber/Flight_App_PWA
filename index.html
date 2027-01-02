@@ -635,7 +635,7 @@ function flightCrewPOB(mission, leg) {
   <div id="tab1" class="app-tab active">
     <h5 style="margin-left: 10px; font-weight: 800; color: #0b5394;">MISSION DASHBOARD</h5>
     <p id="offline-shell-status" role="status"></p>
-    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.01.4 · <span id="flight-backend-version">Backend: not connected</span></p>
+    <p style="margin:0 10px;font-size:0.8rem">Application: flightdeck-2027.01.01.5 · <span id="flight-backend-version">Backend: not connected</span></p>
     <button type="button" class="btn-small" style="margin:6px 10px" onclick="checkOfflineShellUpdate_()">CHECK APP UPDATE</button>
     <p id="offline-recovery-status" role="status"></p>
 
@@ -31669,27 +31669,14 @@ async function readOfflineMissionPackage_() {
         let method, data;
         if (mode === 'WATER') {
           const value = id => String(document.getElementById(id).value || '').trim();
-          const designators = value('wp-water-pair').toUpperCase().split(',').map(part => part.trim());
-          if (!designators.length || designators.some(part => !/^(?:0?[1-9]|[12]\d|3[0-6])[LCR]?$/.test(part))) {
-            throw new Error('Informe cabeceiras válidas de 01 a 36, separadas por vírgula.');
-          }
-          const normalized = designators.map(part => part.replace(/^(\d{1,2})/, digits => digits.padStart(2, '0')));
-          if (new Set(normalized).size !== normalized.length) throw new Error('Há cabeceiras repetidas.');
-          const elevation = value('wp-water-elev');
-          if (!elevation || !Number.isFinite(Number(elevation)) || Number(elevation) < 0) throw new Error('Informe a elevação em pés.');
-          for (const id of ['wp-water-length', 'wp-water-width']) {
-            if (value(id) && (!Number.isFinite(Number(value(id))) || Number(value(id)) <= 0)) throw new Error('Comprimento e largura devem ser positivos.');
-          }
-          data = {
+          data = window.prepareWaterRunwayRegistration({
           icao: String((document.getElementById('wp-water-icao') || {}).value || '').trim().toUpperCase(),
-          runwayDesignators: normalized.join(','),
+          runwayDesignators: value('wp-water-pair'),
           waterName: String((document.getElementById('wp-water-name') || {}).value || '').trim(),
           communityName: String((document.getElementById('wp-water-community') || {}).value || '').trim(),
-          elevationFt: Number(elevation), midpointLat: point.latitude, midpointLon: point.longitude,
-          runwayLengthM: value('wp-water-length') ? Number(value('wp-water-length')) : null,
-          runwayWidthM: value('wp-water-width') ? Number(value('wp-water-width')) : null
-          };
-          if (!data.waterName) throw new Error('Informe o nome da comunidade ou da pista de água.');
+          elevationFt: value('wp-water-elev'), midpointLat: point.latitude, midpointLon: point.longitude,
+          runwayLengthM: value('wp-water-length'), runwayWidthM: value('wp-water-width')
+          });
           method = 'addWaterRunwayToDatabase';
         } else {
           data = { wp_id: String(document.getElementById('wp_id').value || '').trim().toUpperCase(),
@@ -32753,8 +32740,9 @@ async function readOfflineMissionPackage_() {
       <div style="padding:10px; display:grid; gap:10px;">
         <div style="display:grid; grid-template-columns:1.2fr 1fr; gap:8px;">
           <div>
-            <label>Airport ICAO</label>
-            <input id="water-rwy-icao" type="text" placeholder="Type ICAO" oninput="waterRwyRefreshRunwayOptions()" />
+            <label>Identificação interna ou ICAO</label>
+            <input id="water-rwy-icao" type="text" list="water-rwy-location-list" placeholder="Identificação" oninput="waterRwyRefreshRunwayOptions()" />
+            <datalist id="water-rwy-location-list"></datalist>
           </div>
           <div>
             <label>Existing Water Runway</label>
@@ -32770,16 +32758,16 @@ async function readOfflineMissionPackage_() {
         <div id="water-rwy-create-panel" style="display:none; border:1px solid #b2dfdb; border-radius:8px; padding:10px; background:#f2fbfa;">
           <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
             <div>
-              <label>Pilot runway name</label>
+              <label>Nome da comunidade</label>
               <input id="water-rwy-name" type="text" placeholder="Ex: Araca" oninput="waterRwyRenderAutoName()" />
             </div>
             <div>
-              <label>Pair orientation</label>
-              <select id="water-rwy-pair" class="browser-default"></select>
+              <label>Cabeceiras (separadas por vírgula)</label>
+              <input id="water-rwy-pair" type="text" placeholder="09, 18L" />
             </div>
             <div>
               <label>Elevation (ft)</label>
-              <input id="water-rwy-elevation" type="number" inputmode="numeric" min="0" placeholder="Optional" />
+              <input id="water-rwy-elevation" type="number" inputmode="numeric" min="0" placeholder="Obrigatório" />
             </div>
           </div>
           <div style="margin-top:6px; font-size:0.78rem; color:#004d40;">Auto name: <b id="water-rwy-auto-name">W-</b></div>
@@ -33943,16 +33931,6 @@ async function readOfflineMissionPackage_() {
     };
   }
 
-  function _waterRwyRunwayPairs_() {
-    const out = [];
-    for (let n = 1; n <= 18; n++) {
-      const a = String(n).padStart(2, '0');
-      const b = String(n + 18).padStart(2, '0');
-      out.push(a + '/' + b);
-    }
-    return out;
-  }
-
   function _waterRwyReciprocal_(ident) {
     const num = parseInt(String(ident || '').replace(/\D+/g, ''), 10);
     if (!isFinite(num) || num < 1 || num > 36) return '';
@@ -33995,10 +33973,26 @@ async function readOfflineMissionPackage_() {
   function _waterRwyRowsForIcao_(icao) {
     const rows = (window.appData && Array.isArray(window.appData.airports)) ? window.appData.airports : [];
     const target = String(icao || '').trim().toUpperCase();
-    return rows.filter(function(r) {
+    const result = rows.filter(function(r) {
       const rowIcao = String(r && (r.airportICAO || r.icao || r.ICAO) || '').trim().toUpperCase();
       return rowIcao === target;
     });
+    if (typeof window.getLocalWaterRunwayRegistrations === 'function') {
+      try {
+        window.getLocalWaterRunwayRegistrations().forEach(function(entry) {
+          const item = entry.operation, data = item.args[0];
+          const code = data.icao || window.waterRunwayLocationId(data.waterName);
+          if (code !== target) return;
+          result.push({ icao: code, runwayIdent: String(data.runwayDesignators || data.runwayPair || '').replace(/,/g, '/'),
+            runwaySurfaceActual: 'WATER', nome: data.waterName, community: data.communityName,
+            registrationId: item.id, registrationStatus: entry.status });
+        });
+      } catch (error) {
+        console.error('Cadastros locais de pistas de água indisponíveis:', error);
+        if (window.M) M.toast({ html: 'Não foi possível carregar os cadastros locais: ' + error.message, classes: 'red' });
+      }
+    }
+    return result;
   }
 
   function _waterRwyUniqueIcaos_() {
@@ -34008,12 +34002,23 @@ async function readOfflineMissionPackage_() {
       const icao = String(r && (r.airportICAO || r.icao || r.ICAO) || '').trim().toUpperCase();
       if (icao) seen[icao] = true;
     });
+    if (typeof window.getLocalWaterRunwayRegistrations === 'function') {
+      try {
+        window.getLocalWaterRunwayRegistrations().forEach(function(entry) {
+          const data = entry.operation.args[0];
+          seen[data.icao || window.waterRunwayLocationId(data.waterName)] = true;
+        });
+      } catch (error) {
+        console.error('Cadastros locais de pistas de água indisponíveis:', error);
+        if (window.M) M.toast({ html: 'Não foi possível carregar os cadastros locais: ' + error.message, classes: 'red' });
+      }
+    }
     return Object.keys(seen).sort();
   }
 
   function _waterRwyAutoName_(rawName) {
-    const cleaned = String(rawName || '').trim().replace(/\s+/g, '-').replace(/[^A-Za-z0-9\-]/g, '').toUpperCase();
-    return 'W-' + (cleaned || 'UNNAMED');
+    try { return window.waterRunwayLocationId(rawName); }
+    catch (error) { return 'W-'; }
   }
 
   const WATER_SURVEY_DRAFT_PREFIX = 'mba_water_runway_survey_draft_v1:';
@@ -34191,6 +34196,15 @@ async function readOfflineMissionPackage_() {
     document.getElementById('water-rwy-create-panel').style.display = 'none';
     document.getElementById('water-rwy-midpoint').textContent = 'Midpoint: not marked';
     const icaos = _waterRwyUniqueIcaos_();
+    const list = document.getElementById('water-rwy-location-list');
+    list.replaceChildren();
+    icaos.forEach(function(code) {
+      const option = document.createElement('option');
+      option.value = code;
+      const row = _waterRwyRowsForIcao_(code).find(item => item.nome || item.community);
+      if (row) option.label = String(row.community || row.nome);
+      list.appendChild(option);
+    });
     const icaoInput = document.getElementById('water-rwy-icao');
     if (icaoInput) icaoInput.value = icaos.length ? icaos[0] : '';
     waterRwyRenderAutoName();
@@ -34203,6 +34217,7 @@ async function readOfflineMissionPackage_() {
       if (raw !== null) _waterSurveyRestoreDraft_(JSON.parse(raw));
       else if (actorError) _waterSurveyDraftStatus_('Draft not saved: ' + actorError, true);
       else _waterSurveyDraftStatus_('Draft will be saved on this device.', false);
+      waterRwyUpdateRegistrationStatus_();
       waterSurveyDraftOpen = true;
       if (!waterSurveyDraftListeners) {
         ['input', 'change', 'click'].forEach(function(type) {
@@ -34234,17 +34249,7 @@ async function readOfflineMissionPackage_() {
   }
 
   function waterRwyInitPairOptions() {
-    const sel = document.getElementById('water-rwy-pair');
-    if (!sel) return;
-    const pairs = _waterRwyRunwayPairs_();
-    sel.innerHTML = '';
-    pairs.forEach(function(p) {
-      const opt = document.createElement('option');
-      opt.value = p;
-      opt.textContent = p;
-      sel.appendChild(opt);
-    });
-    sel.value = pairs[0] || '';
+    document.getElementById('water-rwy-pair').value = '';
   }
 
   function waterRwyRenderAutoName() {
@@ -34270,7 +34275,7 @@ async function readOfflineMissionPackage_() {
       const ident = String(r && (r.runwayIdent || r.rwyIdent || '') || '').trim().toUpperCase();
       const pair = _waterRwyPairFromIdent_(ident) || ident;
       if (!pair) return;
-      if (!pairMap[pair]) pairMap[pair] = r;
+      if (!pairMap[pair] || r.registrationId) pairMap[pair] = r;
     });
 
     const sel = document.getElementById('water-rwy-existing');
@@ -34283,7 +34288,10 @@ async function readOfflineMissionPackage_() {
     Object.keys(pairMap).sort().forEach(function(pair) {
       const opt = document.createElement('option');
       opt.value = pair;
-      opt.textContent = pair;
+      const row = pairMap[pair];
+      opt.textContent = pair + (row.registrationStatus === 'confirmed' ? ' · cadastro confirmado, aprovação não verificada' :
+        row.registrationStatus === 'review' ? ' · conflito ou rejeição: revisão necessária' :
+        row.registrationStatus === 'pending' ? ' · cadastro local pendente, não aprovado' : '');
       sel.appendChild(opt);
     });
     sel.value = '';
@@ -34295,10 +34303,33 @@ async function readOfflineMissionPackage_() {
     if (!pair) return;
     waterRunwaySurveyState.selectedPair = pair;
     waterRunwaySurveyState.created = true;
+    const row = _waterRwyRowsForIcao_(waterRunwaySurveyState.icao).find(function(item) {
+      return item.registrationId && _waterRwyPairFromIdent_(item.runwayIdent) === pair;
+    });
+    waterRunwaySurveyState.registrationOperationId = row ? row.registrationId : '';
     waterRwyApplyDirectionOptions(pair);
     const status = document.getElementById('water-rwy-create-status');
-    if (status) status.textContent = 'Using existing water runway pair ' + pair + '.';
+    if (status) status.textContent = 'Using existing water runway ' + pair + '.';
+    waterRwyUpdateRegistrationStatus_();
   }
+
+  function waterRwyUpdateRegistrationStatus_() {
+    const id = waterRunwaySurveyState.registrationOperationId;
+    if (!id) return;
+    try {
+      const entry = window.getLocalWaterRunwayRegistrations().find(item => item.operation.id === id);
+      document.getElementById('water-rwy-create-status').textContent = !entry
+        ? 'Cadastro não encontrado; revisão necessária.'
+        : entry.status === 'confirmed' ? 'Cadastro confirmado; aprovação operacional não verificada.'
+        : entry.status === 'pending' ? 'Cadastro local pendente; sem aprovação operacional.'
+        : 'Cadastro em revisão; sem aprovação operacional.';
+    } catch (error) {
+      console.error('Estado do cadastro de pista de água indisponível:', error);
+      document.getElementById('water-rwy-create-status').textContent = 'Estado do cadastro indisponível: ' + error.message;
+    }
+  }
+  window.addEventListener('pwa-tool-receipt-verified', waterRwyUpdateRegistrationStatus_);
+  window.addEventListener('pwa-tool-registration-changed', waterRwyUpdateRegistrationStatus_);
 
   function waterRwyApplyDirectionOptions(pair) {
     const dirSel = document.getElementById('water-rwy-direction');
@@ -34345,89 +34376,32 @@ async function readOfflineMissionPackage_() {
 
   function waterRwySaveInitialRunway() {
     const st = waterRunwaySurveyState;
-    const icao = String((document.getElementById('water-rwy-icao') || {}).value || '').trim().toUpperCase();
-    const pair = String((document.getElementById('water-rwy-pair') || {}).value || '').trim().toUpperCase();
-    const elevRaw = (document.getElementById('water-rwy-elevation') || {}).value;
-    const elevationFt = elevRaw === '' ? null : Number(elevRaw);
-    waterRwyRenderAutoName();
-    if (!icao) {
-      if (window.M) M.toast({ html: 'ICAO is required', classes: 'orange' });
-      return;
+    try {
+      if (!st.midpoint) throw new Error('Marque o ponto central por GPS.');
+      const name = document.getElementById('water-rwy-name').value;
+      const data = window.prepareWaterRunwayRegistration({ icao: '', waterName: name, communityName: name,
+        runwayDesignators: document.getElementById('water-rwy-pair').value,
+        elevationFt: document.getElementById('water-rwy-elevation').value,
+        midpointLat: st.midpoint.lat, midpointLon: st.midpoint.lon });
+      const code = window.waterRunwayLocationId(data.waterName);
+      const existing = _waterRwyRowsForIcao_(code);
+      if (existing.length) throw new Error('Identificação interna já existente; selecione o cadastro ou solicite revisão.');
+      const id = window.enqueueToolAction('addWaterRunwayToDatabase', data);
+      st.icao = code;
+      st.waterName = code;
+      st.elevationFt = data.elevationFt;
+      st.registrationOperationId = id;
+      document.getElementById('water-rwy-icao').value = code;
+      waterRwyRefreshRunwayOptions();
+      const pair = data.runwayDesignators.replace(/,/g, '/');
+      document.getElementById('water-rwy-existing').value = pair;
+      waterRwyApplyExistingSelection();
+      if (!_waterSurveySaveDraft_()) throw new Error('Cadastro salvo na fila, mas o rascunho não foi salvo. Selecione o cadastro local novamente.');
+      if (window.M) M.toast({ html: 'Cadastro local pendente; sem aprovação operacional.', classes: 'orange' });
+    } catch (error) {
+      console.error('Cadastro de pista de água:', error);
+      if (window.M) M.toast({ html: error.message, classes: 'red' });
     }
-    if (!pair) {
-      if (window.M) M.toast({ html: 'Runway pair is required', classes: 'orange' });
-      return;
-    }
-    if (!st.midpoint || !isFinite(st.midpoint.lat) || !isFinite(st.midpoint.lon)) {
-      if (window.M) M.toast({ html: 'Mark midpoint first', classes: 'orange' });
-      return;
-    }
-
-    window.runOrQueueServerAction({
-      method: 'addWaterRunwayToDatabase',
-      args: [{
-        icao: icao,
-        runwayPair: pair,
-        waterName: st.waterName,
-        elevationFt: isFinite(elevationFt) ? elevationFt : null,
-        midpointLat: st.midpoint.lat,
-        midpointLon: st.midpoint.lon
-      }],
-      label: 'Create water runway ' + icao + ' ' + pair
-    }, {
-      onSuccess: function(resp) {
-        if (!resp || !resp.success) {
-          if (window.M) M.toast({ html: (resp && resp.error) ? resp.error : 'Failed to save runway', classes: 'red' });
-          return;
-        }
-        st.icao = icao;
-        st.selectedPair = pair;
-        st.created = true;
-        st.elevationFt = isFinite(elevationFt) ? elevationFt : null;
-        waterRwyApplyDirectionOptions(pair);
-        waterRwyPushLocalAirportRows_(icao, pair, st.waterName, st.elevationFt, st.midpoint);
-        waterRwyRefreshRunwayOptions();
-        const status = document.getElementById('water-rwy-create-status');
-        if (status) status.textContent = 'Saved ' + pair + ' for ' + icao + '. Start measuring.';
-        if (window.M) M.toast({ html: 'Initial water runway saved', classes: 'green' });
-      },
-      onQueued: function() {
-        st.icao = icao;
-        st.selectedPair = pair;
-        st.created = true;
-        st.elevationFt = isFinite(elevationFt) ? elevationFt : null;
-        waterRwyApplyDirectionOptions(pair);
-        if (window.M) M.toast({ html: 'Offline: runway creation queued', classes: 'orange' });
-      },
-      onFailure: function(err) {
-        if (window.M) M.toast({ html: 'Create failed: ' + (err && err.message ? err.message : String(err)), classes: 'red' });
-      }
-    });
-  }
-
-  function waterRwyPushLocalAirportRows_(icao, pair, waterName, elevationFt, midpoint) {
-    if (!window.appData) window.appData = {};
-    if (!Array.isArray(window.appData.airports)) window.appData.airports = [];
-    const dirs = _waterRwyDirectionOptionsFromPair_(pair);
-    dirs.forEach(function(ident) {
-      const exists = window.appData.airports.some(function(r) {
-        const rowIcao = String(r && (r.airportICAO || r.icao || r.ICAO) || '').trim().toUpperCase();
-        const rowRwy = String(r && (r.runwayIdent || r.rwyIdent || '') || '').trim().toUpperCase();
-        return rowIcao === icao && rowRwy === ident;
-      });
-      if (exists) return;
-      window.appData.airports.push({
-        airportICAO: icao,
-        icao: icao,
-        runwayIdent: ident,
-        runwayHeading: _waterRwyHeadingFromDirection_(ident),
-        runwaySurfaceActual: 'WATER',
-        elevationFt: elevationFt,
-        lat: midpoint && midpoint.lat,
-        lon: midpoint && midpoint.lon,
-        nome: waterName
-      });
-    });
   }
 
   function _waterRwyDistanceMeters_(a, b) {

@@ -38,6 +38,50 @@
     return { id: item.id, method: item.method, args: item.args, flightLegId: '',
       actorKey: item.actorKey, queuedAt: item.queuedAt };
   }
+  function waterLocationId(name) {
+    const cleaned = String(name || '').trim().replace(/^W-/i, '').normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, '-').replace(/[^A-Za-z0-9-]/g, '').toUpperCase();
+    if (!cleaned) throw new Error('Nome da comunidade inválido.');
+    return 'W-' + cleaned;
+  }
+  function waterRegistration(data) {
+    const name = String(data.waterName || '').trim();
+    if (!name) throw new Error('Informe o nome da comunidade ou da pista de água.');
+    waterLocationId(name);
+    const parts = String(data.runwayDesignators || '').toUpperCase().split(',').map(part => part.trim());
+    if (parts.some(part => !/^(?:0?[1-9]|[12]\d|3[0-6])[LCR]?$/.test(part))) {
+      throw new Error('Informe cabeceiras válidas de 01 a 36, separadas por vírgula.');
+    }
+    const normalized = parts.map(part => part.replace(/^(\d{1,2})/, digits => digits.padStart(2, '0')));
+    if (new Set(normalized).size !== normalized.length) throw new Error('Há cabeceiras repetidas.');
+    if (data.elevationFt === '' || data.elevationFt == null || !Number.isFinite(Number(data.elevationFt)) || Number(data.elevationFt) < 0) {
+      throw new Error('Informe a elevação em pés.');
+    }
+    for (const [value, limit] of [[data.midpointLat, 90], [data.midpointLon, 180]]) {
+      if (value === '' || value == null || !Number.isFinite(Number(value)) || Math.abs(Number(value)) > limit) {
+        throw new Error('Coordenadas do ponto central inválidas.');
+      }
+    }
+    for (const value of [data.runwayLengthM, data.runwayWidthM]) {
+      if (value != null && value !== '' && (!Number.isFinite(Number(value)) || Number(value) <= 0)) {
+        throw new Error('Comprimento e largura devem ser positivos.');
+      }
+    }
+    return { icao: String(data.icao || '').trim().toUpperCase(), runwayDesignators: normalized.join(','),
+      waterName: name, communityName: String(data.communityName || '').trim(),
+      elevationFt: Number(data.elevationFt), midpointLat: Number(data.midpointLat), midpointLon: Number(data.midpointLon),
+      runwayLengthM: data.runwayLengthM == null || data.runwayLengthM === '' ? null : Number(data.runwayLengthM),
+      runwayWidthM: data.runwayWidthM == null || data.runwayWidthM === '' ? null : Number(data.runwayWidthM) };
+  }
+  function waterEntries() {
+    const binding = actor(), state = read();
+    return state.operations.filter(item => item.actorKey === binding && item.method === 'addWaterRunwayToDatabase')
+      .map(item => ({ operation: item, status: item.status === 'pending' ? 'pending' : 'review' }))
+      .concat(state.receipts.filter(entry => entry.operation?.actorKey === binding &&
+        entry.operation.method === 'addWaterRunwayToDatabase' && entry.receipt?.status === 'persisted' &&
+        entry.receipt.operationId === entry.operation.id)
+        .map(entry => ({ operation: entry.operation, status: 'confirmed' })));
+  }
   function restoreWaypoints() {
     if (!window.appData || !Array.isArray(window.appData.waypoints)) return;
     try {
@@ -70,6 +114,17 @@
     if (method === 'addWaypointToDatabase' && state.operations.some(item =>
       item.actorKey === binding && item.method === method && item.args[0].wp_id === payload.wp_id)) {
       throw new Error('Esta identificação já possui um cadastro pendente ou em revisão.');
+    }
+    if (method === 'addWaterRunwayToDatabase' && payload.waterName && payload.runwayDesignators) {
+      const code = payload.icao || waterLocationId(payload.waterName);
+      const directions = payload.runwayDesignators.split(',');
+      const entries = state.operations.concat(state.receipts.map(entry => entry.operation));
+      if (entries.some(item => item.actorKey === binding && item.method === method && item.args?.[0] &&
+          (item.args[0].icao || waterLocationId(item.args[0].waterName)) === code &&
+          String(item.args[0].runwayDesignators || item.args[0].runwayPair || '').split(/[,/]/)
+            .some(direction => directions.includes(direction.trim().toUpperCase())))) {
+        throw new Error('Esta cabeceira já possui cadastro local ou em revisão.');
+      }
     }
     const item = { id: 'tool_' + crypto.randomUUID(), method, args: [payload],
       flightLegId: '', actorKey: binding, queuedAt: new Date().toISOString(),
@@ -149,6 +204,7 @@
         pending.status = result?.status === 'conflict' ? 'conflict' :
           result?.status === 'rejected' ? 'failed' : 'pending';
         write(latest);
+        window.dispatchEvent?.(new Event('pwa-tool-registration-changed'));
         restoreWaypoints();
         notify('Cadastro preservado: ' + pending.lastError);
         if (pending.status === 'pending' && !retryTimer) {
@@ -165,6 +221,9 @@
   window.showToolSyncStatus = showStatus;
   window.restoreToolWaypoints = restoreWaypoints;
   window.getLocalToolPassengers = passengers;
+  window.prepareWaterRunwayRegistration = waterRegistration;
+  window.waterRunwayLocationId = waterLocationId;
+  window.getLocalWaterRunwayRegistrations = waterEntries;
   window.passengerDependenciesReady = passengerDependenciesReady;
   window.addEventListener('pwa-tool-sync-ready', process);
   window.addEventListener('online', process);

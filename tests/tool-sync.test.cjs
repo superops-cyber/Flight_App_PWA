@@ -44,6 +44,45 @@ const waypoint = { wp_id: 'TEST', latitude: -3.5, longitude: -60.25, type: 'FIX'
 const state = f => JSON.parse(f.data.mba_tool_sync_v1);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+test('water registrations share validation, account binding, identity and duplicate protection', async () => {
+  const f = harness();
+  const data = f.window.prepareWaterRunwayRegistration({ waterName: 'São José', runwayDesignators: '9,18L,36',
+    elevationFt: '0', midpointLat: -3, midpointLon: -60 });
+  assert.equal(f.window.waterRunwayLocationId(data.waterName), 'W-SAO-JOSE');
+  assert.equal(data.runwayDesignators, '09,18L,36');
+  assert.throws(() => f.window.prepareWaterRunwayRegistration({ ...data, runwayDesignators: '09,9' }), /repetidas/);
+  assert.throws(() => f.window.prepareWaterRunwayRegistration({ ...data, runwayDesignators: '37' }), /cabeceiras/);
+  assert.throws(() => f.window.prepareWaterRunwayRegistration({ ...data, elevationFt: '' }), /elevação/);
+  assert.throws(() => f.window.prepareWaterRunwayRegistration({ ...data, midpointLat: 91 }), /Coordenadas/);
+  const id = f.window.enqueueToolAction('addWaterRunwayToDatabase', data);
+  assert.throws(() => f.window.enqueueToolAction('addWaterRunwayToDatabase', { ...data, midpointLat: -4 }), /cadastro local/);
+  assert.equal(f.window.getLocalWaterRunwayRegistrations()[0].operation.id, id);
+  assert.equal(f.window.getLocalWaterRunwayRegistrations()[0].status, 'pending');
+  f.window.__PWA_TOOL_SYNC_READY__ = true;
+  f.window.__PWA_HTTP_TRANSPORT__ = async (action, [operation]) =>
+    ({ status: 'persisted', operationId: operation.id, revision: 'tool:verified' });
+  f.listeners['pwa-tool-sync-ready']();
+  for (let i = 0; i < 10 && state(f).operations.length; i++) await tick();
+  assert.equal(f.window.getLocalWaterRunwayRegistrations()[0].status, 'confirmed');
+  assert.throws(() => f.window.enqueueToolAction('addWaterRunwayToDatabase', data), /cadastro local/);
+  f.window.__PWA_OAUTH_ACTOR_KEY__ = () => 'another';
+  assert.throws(() => f.window.getLocalWaterRunwayRegistrations(), /conta autenticada/);
+});
+
+test('conflicting water registration remains available for review without replay', async () => {
+  const f = harness();
+  const data = f.window.prepareWaterRunwayRegistration({ waterName: 'Aldeia', runwayDesignators: '18',
+    elevationFt: 5, midpointLat: -3, midpointLon: -60 });
+  const id = f.window.enqueueToolAction('addWaterRunwayToDatabase', data);
+  f.window.__PWA_TOOL_SYNC_READY__ = true;
+  f.window.__PWA_HTTP_TRANSPORT__ = async () => ({ status: 'conflict', error: 'colisão' });
+  f.listeners['pwa-tool-sync-ready']();
+  for (let i = 0; i < 10 && state(f).operations[0].status === 'pending'; i++) await tick();
+  assert.equal(f.window.getLocalWaterRunwayRegistrations()[0].status, 'review');
+  assert.equal(state(f).operations[0].id, id);
+  assert.throws(() => f.window.enqueueToolAction('addWaterRunwayToDatabase', { ...data, midpointLat: -4 }), /cadastro local/);
+});
+
 test('offline entries survive restart, retain actor binding, and reject pending identity duplicates', async () => {
   const f = harness();
   f.window.enqueueToolAction('addWaypointToDatabase', waypoint);
